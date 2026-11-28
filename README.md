@@ -8,7 +8,8 @@ SillyTavern 的**按账号独立**快照插件：服务端打包 + 前端可视�
 
 | 分类 | 内容 |
 |---|---|
-| chats | 聊天 JSONL，包含 `chat_metadata.variables`、`chat_metadata.baibai_book`、柏宝绘写进楼层的配图记录 |
+| chats | 聊天 JSONL，包含 `chat_metadata.variables`（MVU/状态栏变量）、`chat_metadata.baibai_book`、柏宝绘写进楼层的配图记录 |
+| characters | 角色卡 PNG，包含卡内嵌的正则、`tavern_helper` 脚本、`depth_prompt` 等作者数据 |
 | worlds | 世界书 |
 | characters | 角色卡 |
 | settings | `settings.json`、预设、主题、快捷回复等，含柏宝砚/柏宝绘的配置 |

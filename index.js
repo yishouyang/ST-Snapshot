@@ -29,9 +29,9 @@ export const info = {
 };
 
 const CATEGORIES = {
-    chats: '聊天记录（含柏宝书 baibai_book / variables、柏宝绘配图）',
+    chats: '聊天记录（含 MVU/状态栏变量、柏宝书 baibai_book、柏宝绘配图）',
     worlds: '世界书',
-    characters: '角色卡',
+    characters: '角色卡（含卡内嵌正则/脚本数据）',
     settings: '设置与预设（含柏宝砚/柏宝绘配置）',
     extensions: '扩展配置与脚本',
     baibaoku: '柏宝库数据库（柏宝书表格/向量/预设）',
