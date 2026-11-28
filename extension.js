@@ -3,6 +3,8 @@ import { getRequestHeaders } from '../../../../script.js';
 const API = '/api/plugins/st-snapshot/v1';
 const PANEL_ID = 'stsnap-panel';
 const OPEN_KEY = 'stsnap:open';
+const REPO_URL = 'https://github.com/yishouyang/ST-Snapshot';
+const INSTALL_CMD = `git clone ${REPO_URL}.git /opt/SillyTavern/plugins/st-snapshot && systemctl restart sillytavern`;
 let state = null;
 let timerId = null;
 
@@ -114,7 +116,7 @@ const TEMPLATE = `
             </tbody>
         </table>
     </div>
-    <div class="stsnap-note">恢复前会自动再存一份当前状态；恢复含柏宝库/设置/扩展的快照后需重启酒馆，只恢复聊天则刷新页面即可。</div>
+    <div class="stsnap-note">恢复前会自动再存一份当前状态；恢复含柏宝库/设置/扩展的快照后需重启酒馆，只恢复聊天则刷新页面即可。<br>仓库：<a href="${REPO_URL}" target="_blank" rel="noopener">github.com/yishouyang/ST-Snapshot</a></div>
 </div>
 `;
 
@@ -143,6 +145,14 @@ function bindEvents(root) {
     root.querySelector('#stsnap-now').addEventListener('click', createNow);
     root.querySelector('#stsnap-refresh').addEventListener('click', () => refresh(true));
     root.querySelector('#stsnap-rows').addEventListener('click', onRowClick);
+    root.querySelector('#stsnap-copy').addEventListener('click', async () => {
+        try {
+            await navigator.clipboard.writeText(INSTALL_CMD);
+            toast('安装命令已复制', 'success');
+        } catch {
+            toast('复制失败，请手动选中命令', 'error');
+        }
+    });
 }
 
 async function saveConfig() {
@@ -299,7 +309,7 @@ async function refresh(showToast = false) {
         const hint = $('#stsnap-hint');
         if (hint) {
             hint.style.display = 'block';
-            hint.innerHTML = '服务端组件未安装或未启用：把本仓库克隆到 <code>plugins/st-snapshot</code> 后重启酒馆，面板会自动出现在这里。';
+            hint.innerHTML = `服务端组件未安装或未启用。在服务器执行下面这条命令后重启酒馆：<pre class="stsnap-cmd">${INSTALL_CMD}</pre><button class="menu_button" id="stsnap-copy">复制安装命令</button>`;
         }
         if (showToast) toast(`读取失败：${error.message}`, 'error');
         return;
