@@ -14,7 +14,7 @@ const PUBLIC_DIR = path.join(SERVER_DIR, 'public');
 const UI_TARGET = path.join(PUBLIC_DIR, 'scripts', 'extensions', 'third-party', 'st-snapshot-ui');
 
 const PLUGIN_ID = 'st-snapshot';
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 const TICK_MS = 30_000;
 const SNAP_PREFIX = 'snap-';
 const MAX_KEEP_HARD = 1000;

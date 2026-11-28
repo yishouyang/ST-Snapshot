@@ -35,10 +35,20 @@ function fmtTime(iso) {
 }
 
 async function request(path, options = {}) {
-    const res = await fetch(`${API}${path}`, {
-        ...options,
-        headers: { ...getRequestHeaders(), ...(options.headers || {}) },
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    let res;
+    try {
+        res = await fetch(`${API}${path}`, {
+            ...options,
+            signal: controller.signal,
+            headers: { ...getRequestHeaders(), ...(options.headers || {}) },
+        });
+    } catch (error) {
+        throw new Error(error?.name === 'AbortError' ? '请求超时' : (error?.message || '网络错误'));
+    } finally {
+        clearTimeout(timer);
+    }
     let payload = null;
     try {
         payload = await res.json();
@@ -145,7 +155,9 @@ function bindEvents(root) {
     root.querySelector('#stsnap-now').addEventListener('click', createNow);
     root.querySelector('#stsnap-refresh').addEventListener('click', () => refresh(true));
     root.querySelector('#stsnap-rows').addEventListener('click', onRowClick);
-    root.querySelector('#stsnap-copy').addEventListener('click', async () => {
+    // 复制按钮只在“服务端未安装”提示里动态生成，用事件委托避免绑定到 null
+    root.addEventListener('click', async (event) => {
+        if (!event.target.closest('#stsnap-copy')) return;
         try {
             await navigator.clipboard.writeText(INSTALL_CMD);
             toast('安装命令已复制', 'success');
@@ -328,7 +340,13 @@ async function init() {
         setTimeout(init, 1000);
         return;
     }
-    await refresh();
+    try {
+        await refresh();
+    } catch (error) {
+        console.error('[Snapshot] 初始化失败', error);
+        const badge = document.querySelector('#stsnap-badge');
+        if (badge) badge.textContent = '加载失败';
+    }
     if (timerId) clearInterval(timerId);
     timerId = setInterval(() => {
         if (!document.getElementById(PANEL_ID)) {
