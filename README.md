@@ -32,7 +32,7 @@ SQLite 不是直接拷文件：打包前用 `node:sqlite` 的 `serialize()` 生�
 ### 方式 A：服主一条命令（推荐，前后端一起装）
 
 ```bash
-git clone <本仓库地址> /opt/SillyTavern/plugins/st-snapshot
+git clone https://github.com/yishouyang/ST-Snapshot.git /opt/SillyTavern/plugins/st-snapshot
 chown -R sillytavern:sillytavern /opt/SillyTavern/plugins/st-snapshot
 systemctl restart sillytavern
 ```
@@ -43,7 +43,7 @@ systemctl restart sillytavern
 
 ### 方式 B：酒馆内一键装前端，再补服务端
 
-1. 酒馆 → 扩展 → 安装扩展 → 填仓库地址（勾选 global）。
+1. 酒馆 → 扩展 → 安装扩展 → 填 `https://github.com/yishouyang/ST-Snapshot`（勾选 global）。
 2. 面板会提示“服务端组件未安装”，按提示把仓库克隆到 `plugins/st-snapshot` 并重启。
 
 ### 方式 C：只手动复制
