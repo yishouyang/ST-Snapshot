@@ -14,7 +14,8 @@ const PUBLIC_DIR = path.join(SERVER_DIR, 'public');
 const UI_TARGET = path.join(PUBLIC_DIR, 'scripts', 'extensions', 'third-party', 'st-snapshot-ui');
 
 const PLUGIN_ID = 'st-snapshot';
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
+const IMPORT_LIMIT_BYTES = 2 * 1024 * 1024 * 1024;
 const TICK_MS = 30_000;
 const SNAP_PREFIX = 'snap-';
 const MAX_KEEP_HARD = 1000;
@@ -182,6 +183,51 @@ function runTar(args) {
             else reject(new Error(`tar exited with ${code}: ${stderr.slice(0, 800)}`));
         });
     });
+}
+
+// 只列出压缩包条目，不落盘，用于导入前校验路径是否安全
+function listTarEntries(file) {
+    return new Promise((resolve, reject) => {
+        const child = spawn('tar', ['-tzf', file], { stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (chunk) => {
+            stdout += chunk.toString();
+            if (stdout.length > 8_000_000) child.kill('SIGKILL');
+        });
+        child.stderr.on('data', (chunk) => {
+            stderr += chunk.toString();
+            if (stderr.length > 4000) stderr = stderr.slice(-4000);
+        });
+        child.on('error', reject);
+        child.on('close', (code) => {
+            if (code === 0) resolve(stdout.split('\n').map((line) => line.trim()).filter(Boolean));
+            else reject(new Error(`不是有效的 tar.gz：${stderr.slice(0, 300) || `exit ${code}`}`));
+        });
+    });
+}
+
+function normalizeEntry(entry) {
+    let name = entry.replace(/\\/g, '/');
+    while (name.startsWith('./')) name = name.slice(2);
+    return name.replace(/\/+$/, '');
+}
+
+// 导入的压缩包来自外部，必须和恢复流程一样严格：不许绝对路径、不许 ..、不许隐藏目录
+function validateImportEntries(entries) {
+    const tops = new Set();
+    for (const raw of entries) {
+        const name = normalizeEntry(raw);
+        if (!name) continue;
+        if (name.startsWith('/')) throw new Error(`压缩包包含绝对路径：${name}`);
+        const parts = name.split('/');
+        if (parts.some((part) => part === '..')) throw new Error(`压缩包包含路径穿越：${name}`);
+        if (parts[0] === 'snapshots') throw new Error('压缩包包含 snapshots 目录，不能导入');
+        if (parts[0].startsWith('.')) throw new Error(`压缩包包含隐藏目录：${name}`);
+        tops.add(parts[0]);
+    }
+    if (!tops.size) throw new Error('压缩包是空的');
+    return Array.from(tops);
 }
 
 function collectEntries(userRoot, cfg) {
@@ -596,6 +642,44 @@ async function restoreSnapshot(userRoot, handle, id) {
     };
 }
 
+// 把外部 .tar.gz 收进来，变成当前账号的一份快照；路径校验在落盘前完成
+async function importSnapshot(userRoot, handle, tmpFile, sourceName = '') {
+    const entries = await listTarEntries(tmpFile);
+    const items = validateImportEntries(entries);
+
+    const dir = snapRoot(userRoot);
+    await fsp.mkdir(dir, { recursive: true });
+
+    const id = `${SNAP_PREFIX}${stamp()}-${randomSuffix()}`;
+    const snapDir = path.join(dir, id);
+    await fsp.mkdir(snapDir, { recursive: false });
+    const archive = path.join(snapDir, 'data.tar.gz');
+
+    try {
+        await fsp.rename(tmpFile, archive);
+        const meta = {
+            id,
+            handle,
+            createdAt: new Date().toISOString(),
+            trigger: 'import',
+            bytes: safeSize(archive),
+            entries: items.length,
+            items: items.slice(0, 50),
+            databases: [],
+            version: VERSION,
+            durationMs: 0,
+            sourceName,
+        };
+        await fsp.writeFile(path.join(snapDir, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');
+        await cleanupSnapshots(userRoot, await loadConfig(userRoot), id);
+        console.log(`[Snapshot] ${handle} 导入 ${id} ${(meta.bytes / 1048576).toFixed(1)}MB (${sourceName || '未知文件'})`);
+        return meta;
+    } catch (error) {
+        await fsp.rm(snapDir, { recursive: true, force: true }).catch(() => {});
+        throw error;
+    }
+}
+
 // ---------- API ----------
 
 function handleUser(req) {
@@ -815,6 +899,72 @@ function registerApi(router) {
         res.setHeader('Content-Type', 'application/gzip');
         res.setHeader('Content-Disposition', `attachment; filename="${id}.tar.gz"`);
         fs.createReadStream(archive).pipe(res);
+    }));
+
+    // 导入：接收原始二进制流（前端用 application/octet-stream），流式落盘，避免占内存
+    router.post('/v1/import', wrap(async (req, res) => {
+        const { root, handle } = handleUser(req);
+        const declared = Number(req.headers['content-length'] || 0);
+        if (declared > IMPORT_LIMIT_BYTES) {
+            const error = new Error('文件超过 2GB 上限');
+            error.status = 413;
+            throw error;
+        }
+
+        // 预留解包所需空间：压缩包 + 解压后的数据
+        try {
+            const st = fs.statfsSync(root);
+            const free = st.bavail * st.bsize;
+            if (declared && free < declared * 3 + 200 * 1024 * 1024) {
+                const error = new Error(`磁盘剩余空间不足（剩 ${(free / 1048576).toFixed(0)}MB）`);
+                error.status = 507;
+                throw error;
+            }
+        } catch (error) {
+            if (error.status) throw error;
+        }
+
+        const tmp = path.join(root, `.import-tmp-${stamp()}-${randomSuffix()}.tar.gz`);
+        let received = 0;
+        try {
+            await new Promise((resolve, reject) => {
+                const ws = fs.createWriteStream(tmp);
+                let failed = false;
+                const fail = (error) => {
+                    if (failed) return;
+                    failed = true;
+                    ws.destroy();
+                    req.destroy();
+                    reject(error);
+                };
+                req.on('data', (chunk) => {
+                    received += chunk.length;
+                    if (received > IMPORT_LIMIT_BYTES) {
+                        const error = new Error('文件超过 2GB 上限');
+                        error.status = 413;
+                        fail(error);
+                    }
+                });
+                req.on('error', fail);
+                ws.on('error', fail);
+                ws.on('finish', resolve);
+                req.pipe(ws);
+            });
+            if (!received) throw new Error('没有收到文件');
+
+            let sourceName = '';
+            try {
+                sourceName = decodeURIComponent(String(req.headers['x-snapshot-name'] || ''));
+            } catch {
+                sourceName = String(req.headers['x-snapshot-name'] || '');
+            }
+            sourceName = sourceName.slice(0, 120);
+
+            const meta = await importSnapshot(root, handle, tmp, sourceName);
+            ok(res, meta);
+        } finally {
+            await fsp.rm(tmp, { force: true }).catch(() => {});
+        }
     }));
 }
 

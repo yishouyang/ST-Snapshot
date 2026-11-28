@@ -7,6 +7,10 @@ const REPO_URL = 'https://github.com/yishouyang/ST-Snapshot';
 const INSTALL_CMD = `git clone ${REPO_URL}.git /opt/SillyTavern/plugins/st-snapshot && systemctl restart sillytavern`;
 let state = null;
 let timerId = null;
+let visibleCount = 5;
+const PAGE_STEP = 10;
+const DEFAULT_VISIBLE = 5;
+const IMPORT_LIMIT = 2 * 1024 * 1024 * 1024;
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -71,11 +75,108 @@ function post(path, body = {}) {
     });
 }
 
+const TIPS_ITEMS = [
+    ['立即快照', '马上把当前账号的数据打包一份，不影响正在使用。'],
+    ['自动快照', '到了间隔、并且最近没有写入时才打包；超过保留份数或容量上限会自动删最旧的。'],
+    ['恢复', '整包换回当前账号，其他账号不受影响。恢复前会自动再存一份「恢复前」快照，选错了还能退回去。'],
+    ['下载', '把这份快照导出成 tar.gz，可以存到自己电脑做冷备份，或搬到另一台酒馆。'],
+    ['导入', '把导出的 tar.gz 传回来，成为当前账号的一份快照，再点「恢复」就能用。换服务器时先导入再恢复。'],
+    ['备份范围', '分类开关决定哪些目录进快照，没勾的不备份。'],
+    ['备份不到', '浏览器 localStorage（部分助手脚本、柏宝砚界面状态）和柏宝书降级模式的 IndexedDB 向量，这些只存在浏览器里。'],
+];
+
+function closeTips() {
+    const layer = document.getElementById('stsnap-tips');
+    if (layer) layer.hidden = true;
+}
+
+function ensureTips() {
+    let layer = document.getElementById('stsnap-tips');
+    if (layer) return layer;
+    layer = document.createElement('div');
+    layer.id = 'stsnap-tips';
+    layer.className = 'stsnap-tips';
+    layer.hidden = true;
+    layer.innerHTML = `
+        <div class="stsnap-tips-card" role="dialog" aria-label="功能说明">
+            <div class="stsnap-tips-head">
+                <b>功能说明</b>
+                <button class="stsnap-tips-close" id="stsnap-tips-close" type="button" aria-label="关闭">×</button>
+            </div>
+            <ul class="stsnap-tips-body">
+                ${TIPS_ITEMS.map(([title, text]) => `<li><b>${title}</b>：${text}</li>`).join('')}
+            </ul>
+        </div>`;
+    document.body.append(layer);
+    layer.addEventListener('click', (event) => {
+        if (event.target === layer) closeTips();
+    });
+    layer.querySelector('#stsnap-tips-close').addEventListener('click', closeTips);
+    document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') closeTips();
+    });
+    return layer;
+}
+
+function openTips() {
+    ensureTips().hidden = false;
+}
+
+function uploadSnapshot(file, onProgress) {
+    return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', `${API}/import`);
+        Object.entries(getRequestHeaders()).forEach(([key, value]) => xhr.setRequestHeader(key, value));
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        xhr.setRequestHeader('X-Snapshot-Name', encodeURIComponent(file.name));
+        xhr.onload = () => {
+            let payload = null;
+            try { payload = JSON.parse(xhr.responseText); } catch { /* ignore */ }
+            if (payload?.ok) resolve(payload.data);
+            else reject(new Error(payload?.error || `HTTP ${xhr.status}`));
+        };
+        xhr.onerror = () => reject(new Error('上传失败，网络中断'));
+        xhr.upload.onprogress = (event) => {
+            if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100));
+        };
+        xhr.send(file);
+    });
+}
+
+async function importFromFile(file) {
+    if (!file) return;
+    if (file.size > IMPORT_LIMIT) {
+        toast('文件超过 2GB 上限', 'error');
+        return;
+    }
+    if (!confirm(`导入 ${file.name}？\n\n会保存为当前账号的一份快照，之后在列表里点「恢复」使用。`)) return;
+
+    const btn = $('#stsnap-import');
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '上传中…';
+    try {
+        const meta = await uploadSnapshot(file, (pct) => { btn.textContent = `上传中 ${pct}%`; });
+        toast(`已导入：${fmtBytes(meta.bytes)}`, 'success');
+        visibleCount = DEFAULT_VISIBLE;
+        await refresh();
+        alert('导入完成。在列表里点「恢复」即可把这份数据换回来。');
+    } catch (error) {
+        toast(`导入失败：${error.message}`, 'error');
+    } finally {
+        btn.disabled = false;
+        btn.textContent = label;
+        const input = $('#stsnap-file');
+        if (input) input.value = '';
+    }
+}
+
 // 用酒馆原生 inline-drawer 结构，外观与其他扩展一致
 const TEMPLATE = `
 <div class="inline-drawer-toggle inline-drawer-header">
     <b>酒馆快照</b>
     <span class="stsnap-badge" id="stsnap-badge">检查中…</span>
+    <button class="stsnap-tips-btn" id="stsnap-tips-btn" type="button" title="功能说明">?</button>
     <div class="fa-solid fa-circle-chevron-down inline-drawer-icon down"></div>
 </div>
 <div class="inline-drawer-content">
@@ -113,8 +214,10 @@ const TEMPLATE = `
     <div class="stsnap-actions">
         <button class="menu_button" id="stsnap-save">保存设置</button>
         <button class="menu_button" id="stsnap-now">立即快照</button>
+        <button class="menu_button" id="stsnap-import">导入快照</button>
         <button class="menu_button" id="stsnap-refresh">刷新列表</button>
     </div>
+    <input type="file" id="stsnap-file" accept=".gz,.tgz,.tar.gz,application/gzip" hidden>
 
     <div class="stsnap-meta" id="stsnap-meta"></div>
     <div class="stsnap-hint" id="stsnap-hint" style="display:none"></div>
@@ -128,6 +231,9 @@ const TEMPLATE = `
                 <tr><td colspan="4" class="stsnap-empty">暂无快照</td></tr>
             </tbody>
         </table>
+    </div>
+    <div class="stsnap-more-wrap">
+        <button class="menu_button" id="stsnap-more" type="button" style="display:none"></button>
     </div>
     <div class="stsnap-note">恢复前会自动再存一份当前状态；恢复含柏宝库/设置/扩展的快照后需重启酒馆，只恢复聊天则刷新页面即可。<br>仓库：<a href="${REPO_URL}" target="_blank" rel="noopener">github.com/yishouyang/ST-Snapshot</a></div>
 </div>
@@ -172,6 +278,16 @@ function bindEvents(root) {
     root.querySelector('#stsnap-now').addEventListener('click', createNow);
     root.querySelector('#stsnap-refresh').addEventListener('click', () => refresh(true));
     root.querySelector('#stsnap-rows').addEventListener('click', onRowClick);
+    root.querySelector('#stsnap-import')?.addEventListener('click', () => root.querySelector('#stsnap-file')?.click());
+    root.querySelector('#stsnap-file')?.addEventListener('change', (event) => {
+        importFromFile(event.target.files?.[0]);
+    });
+    root.querySelector('#stsnap-more')?.addEventListener('click', onMoreClick);
+    root.querySelector('#stsnap-tips-btn')?.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openTips();
+    });
 
     // 酒馆自己处理折叠动画，这里只记录展开状态
     root.querySelector('.inline-drawer-toggle')?.addEventListener('click', () => {
@@ -337,10 +453,15 @@ function fillRows() {
     const tbody = $('#stsnap-rows');
     if (!state.snapshots.length) {
         tbody.innerHTML = '<tr><td colspan="4" class="stsnap-empty">暂无快照，点“立即快照”创建一个</td></tr>';
+        updateMoreButton();
         return;
     }
-    tbody.innerHTML = state.snapshots.map((snap) => {
-        const trigger = snap.trigger === 'manual' ? '手动' : snap.trigger === 'pre-restore' ? '恢复前' : '自动';
+    // 只渲染前 visibleCount 份，列表再长也不会把面板撑爆
+    const shown = state.snapshots.slice(0, visibleCount);
+    tbody.innerHTML = shown.map((snap) => {
+        const trigger = snap.trigger === 'manual' ? '手动'
+            : snap.trigger === 'pre-restore' ? '恢复前'
+            : snap.trigger === 'import' ? '导入' : '自动';
         return `<tr data-time="${snap.createdAt}">
             <td>${fmtTime(snap.createdAt)}</td>
             <td>${trigger}</td>
@@ -352,6 +473,36 @@ function fillRows() {
             </td>
         </tr>`;
     }).join('');
+    updateMoreButton();
+}
+
+function updateMoreButton() {
+    const btn = $('#stsnap-more');
+    if (!btn) return;
+    const total = state?.snapshots?.length || 0;
+    if (total <= DEFAULT_VISIBLE) {
+        btn.style.display = 'none';
+        return;
+    }
+    btn.style.display = '';
+    if (visibleCount < total) {
+        btn.textContent = `显示更多（剩余 ${total - visibleCount} 份）`;
+        btn.dataset.mode = 'more';
+    } else {
+        btn.textContent = `收起列表（只显示前 ${DEFAULT_VISIBLE} 份）`;
+        btn.dataset.mode = 'less';
+    }
+}
+
+function onMoreClick() {
+    if (!state?.snapshots?.length) return;
+    const total = state.snapshots.length;
+    if (visibleCount >= total) {
+        visibleCount = DEFAULT_VISIBLE;
+    } else {
+        visibleCount = Math.min(total, visibleCount + PAGE_STEP);
+    }
+    fillRows();
 }
 
 async function refresh(showToast = false) {
