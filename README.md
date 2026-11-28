@@ -51,7 +51,9 @@ chown -R sillytavern:sillytavern /opt/SillyTavern/plugins/st-snapshot
 systemctl restart sillytavern
 ```
 
-插件启动后会自动把前端面板部署到 `public/scripts/extensions/third-party/st-snapshot-ui/`，刷新酒馆即可在扩展设置里看到「酒馆快照」。
+插件启动后会自动把前端面板部署到 `public/scripts/extensions/third-party/st-snapshot-ui/`，刷新酒馆即可在扩展设置里看到「酒馆快照」。之后升级插件（`git pull` + 重启）面板会自动同步，不用手动覆盖。
+
+如果你用酒馆的「安装扩展」装过本仓库，面板目录是 git 管理的，插件不会去改它，更新请走酒馆的扩展更新。
 
 一键脚本（自动找酒馆目录、克隆、部署面板、重启服务）：
 

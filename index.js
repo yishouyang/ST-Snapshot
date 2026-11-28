@@ -838,20 +838,37 @@ function findExistingUi() {
     return null;
 }
 
+async function sameFile(a, b) {
+    try {
+        const [x, y] = await Promise.all([fsp.readFile(a), fsp.readFile(b)]);
+        return x.equals(y);
+    } catch {
+        return false;
+    }
+}
+
 async function deployUiIfNeeded() {
-    if (findExistingUi()) return;
     const sources = [
         [path.join(__dirname, 'manifest.json'), path.join(UI_TARGET, 'manifest.json')],
         [path.join(__dirname, 'extension.js'), path.join(UI_TARGET, 'extension.js')],
         [path.join(__dirname, 'style.css'), path.join(UI_TARGET, 'style.css')],
     ];
     if (!fs.existsSync(sources[1][0])) return;
+
+    // 已经有面板：如果是用户用“安装扩展”装的仓库目录，交给 git 管理，不动；
+    // 如果是自己部署的 st-snapshot-ui，则按内容同步，保证升级后面板跟着更新。
+    const existing = findExistingUi();
+    if (existing && path.basename(existing) !== path.basename(UI_TARGET)) return;
+
     try {
         await fsp.mkdir(UI_TARGET, { recursive: true });
+        let changed = 0;
         for (const [src, dst] of sources) {
+            if (await sameFile(src, dst)) continue;
             await fsp.copyFile(src, dst);
+            changed++;
         }
-        console.log(`[Snapshot] 已部署前端面板到 ${UI_TARGET}`);
+        if (changed) console.log(`[Snapshot] 已同步前端面板（${changed} 个文件）`);
     } catch (error) {
         console.warn('[Snapshot] 部署前端面板失败:', error?.message || error);
     }
