@@ -90,7 +90,8 @@ function closeTips() {
     if (layer) layer.hidden = true;
 }
 
-function ensureTips() {
+// 悬浮卡片挂在面板内部，不再使用全屏遮罩
+function ensureTips(root) {
     let layer = document.getElementById('stsnap-tips');
     if (layer) return layer;
     layer = document.createElement('div');
@@ -107,19 +108,28 @@ function ensureTips() {
                 ${TIPS_ITEMS.map(([title, text]) => `<li><b>${title}</b>：${text}</li>`).join('')}
             </ul>
         </div>`;
-    document.body.append(layer);
-    layer.addEventListener('click', (event) => {
-        if (event.target === layer) closeTips();
+    root.append(layer);
+    layer.querySelector('#stsnap-tips-close').addEventListener('click', (event) => {
+        event.stopPropagation();
+        closeTips();
     });
-    layer.querySelector('#stsnap-tips-close').addEventListener('click', closeTips);
     document.addEventListener('keydown', (event) => {
         if (event.key === 'Escape') closeTips();
+    });
+    // 点击卡片和问号按钮以外的区域，自动关闭
+    document.addEventListener('click', (event) => {
+        const current = document.getElementById('stsnap-tips');
+        if (!current || current.hidden) return;
+        if (current.contains(event.target) || event.target.closest('#stsnap-tips-btn')) return;
+        current.hidden = true;
     });
     return layer;
 }
 
-function openTips() {
-    ensureTips().hidden = false;
+// 即按即停：问号按钮点开，再点关闭
+function toggleTips(root) {
+    const layer = ensureTips(root);
+    layer.hidden = !layer.hidden;
 }
 
 function uploadSnapshot(file, onProgress) {
@@ -286,7 +296,7 @@ function bindEvents(root) {
     root.querySelector('#stsnap-tips-btn')?.addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
-        openTips();
+        toggleTips(root);
     });
 
     // 酒馆自己处理折叠动画，这里只记录展开状态

@@ -231,30 +231,30 @@
 
 .stsnap-tips-btn:hover { opacity: 1; }
 
-/* 功能说明弹层 */
+/* 悬浮功能说明卡片：贴在面板右侧，不遮罩页面 */
+#stsnap-panel {
+    position: relative;
+}
+
 .stsnap-tips {
-    position: fixed;
-    inset: 0;
-    z-index: 99999;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 16px;
-    background: rgba(0, 0, 0, 0.55);
+    position: absolute;
+    top: 38px;
+    right: 6px;
+    z-index: 1000;
+    width: min(320px, 82vw);
 }
 
 .stsnap-tips[hidden] { display: none; }
 
 .stsnap-tips-card {
-    width: min(520px, 100%);
-    max-height: 80vh;
+    max-height: 55vh;
     overflow-y: auto;
-    padding: 14px 16px;
+    padding: 10px 12px;
     border-radius: 10px;
     border: 1px solid var(--SmartThemeBorderColor, #555);
     background: var(--SmartThemeBlurTintColor, #222);
     color: var(--SmartThemeBodyColor, #eee);
-    box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
+    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.55);
 }
 
 .stsnap-tips-head {
