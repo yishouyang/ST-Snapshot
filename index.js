@@ -1,6 +1,6 @@
 // 酒馆快照 / SillyTavern Snapshot
 // 服务端插件 + 前端面板（同一仓库双用途）。
-// v1.1：SQLite 热备份、低优先级 IO、空闲检测、全局串行队列、自动部署前端面板。
+// v1.2：柏宝系列识别（书/箱/砚/绘/库）、恢复回滚、临时目录自清理、原生面板外观。
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -14,7 +14,7 @@ const PUBLIC_DIR = path.join(SERVER_DIR, 'public');
 const UI_TARGET = path.join(PUBLIC_DIR, 'scripts', 'extensions', 'third-party', 'st-snapshot-ui');
 
 const PLUGIN_ID = 'st-snapshot';
-const VERSION = '1.1.1';
+const VERSION = '1.2.0';
 const TICK_MS = 30_000;
 const SNAP_PREFIX = 'snap-';
 const MAX_KEEP_HARD = 1000;
@@ -29,13 +29,13 @@ export const info = {
 };
 
 const CATEGORIES = {
-    chats: '聊天记录（含柏宝书 baibai_book / variables）',
+    chats: '聊天记录（含柏宝书 baibai_book / variables、柏宝绘配图）',
     worlds: '世界书',
     characters: '角色卡',
-    settings: '设置与预设',
+    settings: '设置与预设（含柏宝砚/柏宝绘配置）',
     extensions: '扩展配置与脚本',
-    baibaoku: '柏宝库数据库（柏宝书表格/向量）',
-    media: '背景与头像',
+    baibaoku: '柏宝库数据库（柏宝书表格/向量/预设）',
+    media: '背景、头像与生成图片',
     backups: '酒馆自带聊天备份',
     other: '其他数据',
 };
@@ -80,6 +80,7 @@ const CATEGORY_BY_NAME = new Map([
     ['extensions', 'extensions'],
     ['baibaoku', 'baibaoku'],
     ['backgrounds', 'media'],
+    ['user', 'media'],
     ['User Avatars', 'media'],
     ['thumbnails', 'media'],
     ['backups', 'backups'],
@@ -538,18 +539,49 @@ async function restoreSnapshot(userRoot, handle, id) {
         return null;
     });
 
-    const items = await fsp.readdir(tmpDir);
+    // 只接受快照自己写出的顶层条目，拒绝 snapshots / 点开头目录 / 路径穿越
+    const items = (await fsp.readdir(tmpDir)).filter((item) => {
+        if (!item || item.startsWith('.') || item === 'snapshots') return false;
+        if (item.includes('/') || item.includes('\\')) return false;
+        const resolved = path.resolve(tmpDir, item);
+        return resolved.startsWith(path.resolve(tmpDir) + path.sep);
+    });
+    if (!items.length) {
+        await fsp.rm(tmpDir, { recursive: true, force: true });
+        throw new Error('快照内容为空或不合法');
+    }
+
     await fsp.mkdir(oldDir, { recursive: true });
 
     let restored = 0;
-    for (const item of items) {
-        const source = path.join(tmpDir, item);
-        const target = path.join(userRoot, item);
-        if (fs.existsSync(target)) {
-            await fsp.rename(target, path.join(oldDir, item));
+    const moved = [];
+    try {
+        for (const item of items) {
+            const source = path.join(tmpDir, item);
+            const target = path.join(userRoot, item);
+            if (fs.existsSync(target)) {
+                await fsp.rename(target, path.join(oldDir, item));
+                moved.push(item);
+            }
+            await fsp.rename(source, target);
+            restored++;
         }
-        await fsp.rename(source, target);
-        restored++;
+    } catch (error) {
+        // 中途失败：把已经挪走的旧数据放回去，避免半恢复状态
+        console.warn('[Snapshot] 恢复中断，开始回滚:', error?.message || error);
+        for (const item of moved) {
+            try {
+                const back = path.join(oldDir, item);
+                const target = path.join(userRoot, item);
+                if (fs.existsSync(back)) {
+                    await fsp.rm(target, { recursive: true, force: true });
+                    await fsp.rename(back, target);
+                }
+            } catch (rollbackError) {
+                console.error(`[Snapshot] 回滚 ${item} 失败:`, rollbackError?.message || rollbackError);
+            }
+        }
+        throw new Error(`恢复中断，已回滚：${error?.message || error}`);
     }
 
     await fsp.rm(tmpDir, { recursive: true, force: true });
@@ -595,6 +627,91 @@ function wrap(fn) {
     };
 }
 
+const BAIBAI_EXTENSIONS = [
+    { key: 'book', label: '柏宝书', dirs: ['ST-BaiBai-Book', 'ST-BaiBai-Book-main'] },
+    { key: 'tools', label: '柏宝箱', dirs: ['ST-BaiBai-Tools', 'ST-BaiBai-Tools-main'] },
+    { key: 'inkwell', label: '柏宝砚', dirs: ['ST-BaiBai-Inkwell', 'ST-BaiBai-Inkwell-main'] },
+    { key: 'image', label: '柏宝绘', dirs: ['ST-BaiBai-Image', 'ST-BaiBai-Image-main'] },
+];
+
+const THIRD_PARTY_DIR = path.join(PUBLIC_DIR, 'scripts', 'extensions', 'third-party');
+
+// 识别已安装的柏宝系列，告诉面板“这次备份到底覆盖了谁”
+function detectModules(userRoot) {
+    let installed = [];
+    try {
+        installed = fs.readdirSync(THIRD_PARTY_DIR);
+    } catch { /* ignore */ }
+    const modules = BAIBAI_EXTENSIONS.map((mod) => {
+        const found = mod.dirs.find((d) => installed.includes(d));
+        let dataBytes = 0;
+        if (found && mod.key === 'inkwell') {
+            dataBytes = dirSize(path.join(userRoot, 'extensions'));
+        }
+        return { key: mod.key, label: mod.label, installed: !!found, dataBytes };
+    });
+
+    const baibaokuInstalled = isDir(path.join(SERVER_DIR, 'plugins', 'baibaoku'));
+    const dbs = databaseInfo(userRoot);
+    modules.push({
+        key: 'baibaoku',
+        label: '柏宝库',
+        installed: baibaokuInstalled,
+        dataBytes: dbs.bytes,
+        databases: dbs.count,
+    });
+
+    const inkwell = modules.find((m) => m.key === 'inkwell');
+    if (inkwell?.installed) inkwell.note = '部分界面状态存在浏览器 localStorage，不随快照备份';
+
+    return modules;
+}
+
+function dirSize(dir) {
+    let total = 0;
+    let entries = [];
+    try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+        return 0;
+    }
+    for (const entry of entries) {
+        const p = path.join(dir, entry.name);
+        try {
+            if (entry.isDirectory()) total += dirSize(p);
+            else total += fs.statSync(p).size;
+        } catch { /* ignore */ }
+    }
+    return total;
+}
+
+// 清理历史遗留的暂存/恢复临时目录（点开头目录不会被打包，但会占磁盘）
+async function cleanupTempDirs(userRoot) {
+    const removed = [];
+    let names = [];
+    try {
+        names = await fsp.readdir(userRoot);
+    } catch {
+        return removed;
+    }
+    const now = Date.now();
+    for (const name of names) {
+        if (!/^\.(snap-stage|restore-tmp|restore-old)-/.test(name)) continue;
+        const p = path.join(userRoot, name);
+        try {
+            const st = await fsp.stat(p);
+            // 只清理超过 1 小时的残留，正在进行的恢复不受影响
+            if (now - st.mtimeMs < 3600_000) continue;
+            await fsp.rm(p, { recursive: true, force: true });
+            removed.push(name);
+        } catch (error) {
+            console.warn(`[Snapshot] 清理临时目录失败 ${name}:`, error?.message || error);
+        }
+    }
+    if (removed.length) console.log(`[Snapshot] 已清理残留临时目录 ${removed.length} 个`);
+    return removed;
+}
+
 function databaseInfo(userRoot) {
     const dir = path.join(userRoot, 'baibaoku', 'databases');
     let names = [];
@@ -620,9 +737,12 @@ function registerApi(router) {
         const cfg = await loadConfig(root);
         const list = await listSnapshots(root);
         const latestAt = list[0]?.createdAt || null;
-        const nextRunAt = cfg.enabled
-            ? new Date((latestAt ? Date.parse(latestAt) : Date.now()) + cfg.intervalMinutes * 60000).toISOString()
+        const now = Date.now();
+        const dueAt = cfg.enabled
+            ? Math.max(now, (latestAt ? Date.parse(latestAt) : now) + cfg.intervalMinutes * 60000)
             : null;
+        const nextRunAt = dueAt ? new Date(dueAt).toISOString() : null;
+        await cleanupTempDirs(root).catch(() => {});
         let disk = null;
         try {
             const st = fs.statfsSync(root);
@@ -646,6 +766,7 @@ function registerApi(router) {
             queueDepth,
             lastActivityAt: active ? new Date(active).toISOString() : null,
             databaseInfo: databaseInfo(root),
+            modules: detectModules(root),
         });
     }));
 

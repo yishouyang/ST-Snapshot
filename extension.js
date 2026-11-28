@@ -71,13 +71,16 @@ function post(path, body = {}) {
     });
 }
 
+// 用酒馆原生 inline-drawer 结构，外观与其他扩展一致
 const TEMPLATE = `
-<summary class="stsnap-summary">
-    <span class="stsnap-title">酒馆快照</span>
+<div class="inline-drawer-toggle inline-drawer-header">
+    <b>酒馆快照</b>
     <span class="stsnap-badge" id="stsnap-badge">检查中…</span>
-</summary>
-<div class="stsnap-body">
-    <div class="stsnap-desc">按账号独立备份 <code>data/&lt;账号&gt;/</code>，包含聊天、世界书、角色、设置、柏宝库 SQLite（柏宝书表格/向量）。恢复只覆盖当前账号。</div>
+    <div class="fa-solid fa-circle-chevron-down inline-drawer-icon down"></div>
+</div>
+<div class="inline-drawer-content">
+    <div class="stsnap-desc">按账号独立备份 <code>data/&lt;账号&gt;/</code>，恢复只覆盖当前账号。</div>
+    <div class="stsnap-modules" id="stsnap-modules"></div>
 
     <div class="stsnap-grid">
         <label class="stsnap-field">
@@ -137,17 +140,31 @@ function ensurePanel() {
         || document.querySelector('#left-nav-panel .drawer-content');
     if (!container) return null;
 
-    const block = document.createElement('details');
-    block.id = PANEL_ID;
-    block.className = 'stsnap-panel';
-    block.open = localStorage.getItem(OPEN_KEY) !== '0';
-    block.innerHTML = TEMPLATE;
-    block.addEventListener('toggle', () => {
-        localStorage.setItem(OPEN_KEY, block.open ? '1' : '0');
-    });
-    container.append(block);
-    bindEvents(block);
-    return block;
+    const wrap = document.createElement('div');
+    wrap.className = 'extension_container';
+    wrap.id = `${PANEL_ID}-wrap`;
+
+    const drawer = document.createElement('div');
+    drawer.className = 'inline-drawer m-t-1 wide100p';
+    drawer.id = PANEL_ID;
+    drawer.innerHTML = TEMPLATE;
+    wrap.append(drawer);
+    container.append(wrap);
+
+    applyOpenState(drawer, localStorage.getItem(OPEN_KEY) !== '0');
+    bindEvents(drawer);
+    return drawer;
+}
+
+function applyOpenState(drawer, open) {
+    const icon = drawer.querySelector('.inline-drawer-icon');
+    const content = drawer.querySelector('.inline-drawer-content');
+    if (!icon || !content) return;
+    content.style.display = open ? 'block' : 'none';
+    icon.classList.toggle('down', !open);
+    icon.classList.toggle('up', open);
+    icon.classList.toggle('fa-circle-chevron-down', !open);
+    icon.classList.toggle('fa-circle-chevron-up', open);
 }
 
 function bindEvents(root) {
@@ -155,6 +172,16 @@ function bindEvents(root) {
     root.querySelector('#stsnap-now').addEventListener('click', createNow);
     root.querySelector('#stsnap-refresh').addEventListener('click', () => refresh(true));
     root.querySelector('#stsnap-rows').addEventListener('click', onRowClick);
+
+    // 酒馆自己处理折叠动画，这里只记录展开状态
+    root.querySelector('.inline-drawer-toggle')?.addEventListener('click', () => {
+        setTimeout(() => {
+            const icon = root.querySelector('.inline-drawer-icon');
+            if (!icon) return;
+            localStorage.setItem(OPEN_KEY, icon.classList.contains('up') ? '1' : '0');
+        }, 120);
+    });
+
     // 复制按钮只在“服务端未安装”提示里动态生成，用事件委托避免绑定到 null
     root.addEventListener('click', async (event) => {
         if (!event.target.closest('#stsnap-copy')) return;
@@ -274,9 +301,27 @@ function fillForm() {
     });
 }
 
+function fillModules() {
+    const box = $('#stsnap-modules');
+    if (!box) return;
+    const mods = state.modules || [];
+    if (!mods.length) {
+        box.style.display = 'none';
+        return;
+    }
+    box.innerHTML = mods.map((mod) => {
+        const installed = mod.installed;
+        const size = mod.dataBytes ? ` · ${fmtBytes(mod.dataBytes)}` : '';
+        const dbs = mod.databases ? ` · ${mod.databases} 个库` : '';
+        const title = mod.note || `${mod.label}${installed ? '：已被本次快照覆盖' : '：未安装'}`;
+        return `<span class="stsnap-chip ${installed ? 'on' : 'off'}" title="${title}">${mod.label}${installed ? (dbs || size) : ' 未装'}</span>`;
+    }).join('');
+    box.style.display = '';
+}
+
 function fillMeta() {
     const next = state.config.enabled ? `下次约 ${fmtTime(state.nextRunAt)}` : '自动快照已关闭';
-    const db = state.databaseInfo
+    const db = state.databaseInfo?.count
         ? `　|　柏宝库 ${state.databaseInfo.count} 个库 / ${fmtBytes(state.databaseInfo.bytes)}`
         : '';
     const idle = state.config.idleSeconds > 0 ? `　|　空闲 ${state.config.idleSeconds}s 后打包` : '';
@@ -329,6 +374,7 @@ async function refresh(showToast = false) {
     const hint = $('#stsnap-hint');
     if (hint) hint.style.display = 'none';
     fillForm();
+    fillModules();
     fillMeta();
     fillRows();
     if (showToast) toast('已刷新', 'success');

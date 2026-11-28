@@ -1,52 +1,11 @@
-.stsnap-panel {
-    margin: 8px 0;
-    border: 1px solid var(--SmartThemeBorderColor, #444);
-    border-radius: 10px;
-    background: var(--SmartThemeBlurTintColor, rgba(0, 0, 0, 0.15));
-    font-size: 13px;
-    overflow: hidden;
-}
-
-.stsnap-summary {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 8px 12px;
-    cursor: pointer;
-    user-select: none;
-    list-style: none;
-}
-
-.stsnap-summary::-webkit-details-marker {
-    display: none;
-}
-
-.stsnap-summary::before {
-    content: "▸";
-    font-size: 11px;
-    opacity: 0.7;
-    margin-right: 2px;
-}
-
-.stsnap-panel[open] .stsnap-summary::before {
-    content: "▾";
-}
-
-.stsnap-title {
-    font-weight: 700;
-    font-size: 15px;
-    margin-right: auto;
-}
-
-.stsnap-body {
-    padding: 0 12px 12px;
-}
+/* 酒馆快照：外层用酒馆原生 inline-drawer，内部样式只做最小补充 */
 
 .stsnap-badge {
-    padding: 2px 8px;
+    margin-left: 8px;
+    padding: 1px 8px;
     border-radius: 999px;
     font-size: 11px;
+    font-weight: 400;
     border: 1px solid var(--SmartThemeBorderColor, #555);
     opacity: 0.85;
     white-space: nowrap;
@@ -55,8 +14,23 @@
 .stsnap-badge-busy { color: #ffb74d; }
 .stsnap-badge-error { color: #ef5350; }
 
+#stsnap-panel .inline-drawer-toggle {
+    gap: 6px;
+    cursor: pointer;
+    user-select: none;
+}
+
+#stsnap-panel .inline-drawer-toggle b {
+    margin-right: auto;
+    font-size: 15px;
+}
+
+#stsnap-panel .inline-drawer-content {
+    font-size: 13px;
+}
+
 .stsnap-desc {
-    margin: 0 0 10px;
+    margin: 8px 0;
     font-size: 12px;
     opacity: 0.8;
     line-height: 1.5;
@@ -65,6 +39,25 @@
 .stsnap-desc code {
     font-size: 11px;
 }
+
+.stsnap-modules {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-bottom: 10px;
+}
+
+.stsnap-chip {
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    line-height: 1.6;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
+    white-space: nowrap;
+}
+
+.stsnap-chip.on { opacity: 0.9; }
+.stsnap-chip.off { opacity: 0.45; text-decoration: line-through; }
 
 .stsnap-grid {
     display: grid;
@@ -128,6 +121,12 @@
     flex-wrap: wrap;
     gap: 8px;
     margin-top: 12px;
+}
+
+.stsnap-actions .menu_button {
+    flex: 1 1 auto;
+    min-width: 96px;
+    white-space: nowrap;
 }
 
 .stsnap-meta {
@@ -201,16 +200,6 @@
     line-height: 1.5;
 }
 
-@media (max-width: 480px) {
-    .stsnap-grid {
-        grid-template-columns: repeat(2, minmax(120px, 1fr));
-    }
-    .stsnap-table th:nth-child(2),
-    .stsnap-table td:nth-child(2) {
-        display: none;
-    }
-}
-
 .stsnap-cmd {
     margin: 6px 0;
     padding: 6px 8px;
@@ -221,4 +210,30 @@
     white-space: pre-wrap;
     word-break: break-all;
     user-select: all;
+}
+
+@media (max-width: 480px) {
+    .stsnap-grid {
+        grid-template-columns: repeat(2, minmax(110px, 1fr));
+    }
+
+    /* 窄屏：按钮堆成整行，文字不再被挤成竖排 */
+    .stsnap-actions {
+        flex-direction: column;
+    }
+
+    .stsnap-actions .menu_button {
+        flex: 1 1 100%;
+        width: 100%;
+        white-space: normal;
+    }
+
+    .stsnap-table th:nth-child(2),
+    .stsnap-table td:nth-child(2) {
+        display: none;
+    }
+
+    .stsnap-op {
+        padding: 2px 6px !important;
+    }
 }

@@ -8,17 +8,31 @@ SillyTavern 的**按账号独立**快照插件：服务端打包 + 前端可视�
 
 | 分类 | 内容 |
 |---|---|
-| chats | 聊天 JSONL，包含 `chat_metadata.variables`、`chat_metadata.baibai_book` 等扩展状态 |
+| chats | 聊天 JSONL，包含 `chat_metadata.variables`、`chat_metadata.baibai_book`、柏宝绘写进楼层的配图记录 |
 | worlds | 世界书 |
 | characters | 角色卡 |
-| settings | `settings.json`、预设、主题、快捷回复等 |
+| settings | `settings.json`、预设、主题、快捷回复等，含柏宝砚/柏宝绘的配置 |
 | extensions | 扩展配置与脚本 |
 | baibaoku | 柏宝库 SQLite（柏宝书表格、向量、预设备份） |
-| media | 背景、头像、缩略图 |
+| media | 背景、头像、缩略图，以及 `user/images` 下柏宝绘生成的图片 |
 | backups | 酒馆自带聊天备份（默认关闭，通常几百 MB） |
 | other | 其余用户数据 |
 
 SQLite 不是直接拷文件：打包前用 `node:sqlite` 的 `serialize()` 生成一致副本，再写入归档，避免 WAL 正在写入时拿到半个数据库。归档里不会带 `-wal` / `-shm`。
+
+### 柏宝系列覆盖情况
+
+面板顶部会显示检测到的模块（未安装的会标“未装”）：
+
+| 模块 | 存放位置 | 是否随快照备份 |
+|---|---|---|
+| 柏宝书 | 聊天 `chat_metadata`、`baibaoku/databases/*.sqlite` | 是 |
+| 柏宝箱 | `settings.json`、`baibaoku` | 是 |
+| 柏宝砚 | `settings.json`、`extensions/`；部分界面状态在浏览器 localStorage | 服务器端数据是，localStorage 否 |
+| 柏宝绘 | 聊天楼层的配图、`user/images`、`settings.json` | 是 |
+| 柏宝库 | `baibaoku/databases/*.sqlite` | 是（SQLite 热备份） |
+
+柏宝阁是 Android 保活客户端，本身不产生服务器数据，无需备份。
 
 ## 性能
 
@@ -39,7 +53,13 @@ systemctl restart sillytavern
 
 插件启动后会自动把前端面板部署到 `public/scripts/extensions/third-party/st-snapshot-ui/`，刷新酒馆即可在扩展设置里看到「酒馆快照」。
 
-> 也可以直接运行仓库里的 `install-server.sh`（自动克隆到 `/opt/SillyTavern/plugins/st-snapshot` 并部署面板）。
+一键脚本（自动找酒馆目录、克隆、部署面板、重启服务）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/yishouyang/ST-Snapshot/main/install-server.sh | sudo bash
+```
+
+也可以先下载再执行，支持指定目录和跳过重启：`sudo bash install-server.sh /opt/SillyTavern --no-restart`。
 >
 > 仓库同时带 `manifest.json`，所以它也可以被酒馆的「安装扩展」直接克隆；但酒馆原生只支持一键安装**前端扩展**，服务端插件仍需上面这条 `git clone`（或运行 `install-server.sh`）。
 
@@ -55,10 +75,12 @@ systemctl restart sillytavern
 
 ## 面板
 
-- 可折叠，展开状态记在浏览器本地。
+- 用酒馆原生 `inline-drawer` 结构，外观与其他扩展一致，展开状态记在浏览器本地。
+- 顶部显示柏宝系列模块检测与数据量。
 - 自动快照开关、间隔、空闲秒数、保留份数、容量上限。
 - 分类勾选、立即快照、列表（恢复 / 下载 / 删除）。
-- 顶部徽章显示状态：已启用 / 正在备份 / 服务未就绪。
+- 徽章显示状态：已启用 / 正在备份 / 服务未就绪。
+- 手机窄屏下按钮自动堆成整行，不会被挤成竖排。
 
 ## 恢复行为
 
@@ -66,6 +88,9 @@ systemctl restart sillytavern
 2. 自动创建 `pre-restore` 快照。
 3. 当前账号同名目录移到 `.restore-old-<时间>`。
 4. 快照内容放回原位。
+5. 中途任何一步失败会自动回滚，避免半恢复状态。
+
+恢复只接受快照自己写出的顶层条目，会拒绝 `snapshots`、点开头目录和路径穿越的条目。
 
 恢复 `baibaoku` / `settings.json` / `extensions` 后**必须重启酒馆**：运行中的进程还持有旧 SQLite 文件句柄，不重启会继续写旧文件。
 
@@ -88,3 +113,6 @@ POST 需要酒馆 CSRF 头，前端已通过 `getRequestHeaders()` 处理。
 - 快照与酒馆同盘，整机/磁盘损坏会一起丢；重要数据请定期下载到本地。
 - 恢复是整目录替换，不合并新消息。
 - 自动快照依赖文件 mtime 判断空闲；如果别的程序持续触碰 `chats/`，可能被判定为活跃。
+- 柏宝砚放在浏览器 localStorage 里的界面状态不在服务端快照范围内。
+- 柏宝书在“未安装柏宝库、降级到浏览器 IndexedDB”时，向量数据同样不在服务端快照范围内。
+- 快照目录里残留的 `.snap-stage-*` / `.restore-tmp-*` / `.restore-old-*` 会在 1 小时后自动清理。
