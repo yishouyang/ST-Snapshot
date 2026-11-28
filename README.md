@@ -39,12 +39,15 @@ systemctl restart sillytavern
 
 插件启动后会自动把前端面板部署到 `public/scripts/extensions/third-party/st-snapshot-ui/`，刷新酒馆即可在扩展设置里看到「酒馆快照」。
 
+> 也可以直接运行仓库里的 `install-server.sh`（自动克隆到 `/opt/SillyTavern/plugins/st-snapshot` 并部署面板）。
+>
 > 仓库同时带 `manifest.json`，所以它也可以被酒馆的「安装扩展」直接克隆；但酒馆原生只支持一键安装**前端扩展**，服务端插件仍需上面这条 `git clone`（或运行 `install-server.sh`）。
 
 ### 方式 B：酒馆内一键装前端，再补服务端
 
 1. 酒馆 → 扩展 → 安装扩展 → 填 `https://github.com/yishouyang/ST-Snapshot`（勾选 global）。
 2. 面板会提示“服务端组件未安装”，按提示把仓库克隆到 `plugins/st-snapshot` 并重启。
+3. 如果服务端已经按方式 A 装过，**不要再点安装扩展**，否则会出现两个同名面板。
 
 ### 方式 C：只手动复制
 
