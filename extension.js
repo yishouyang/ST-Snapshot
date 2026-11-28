@@ -1,0 +1,335 @@
+import { getRequestHeaders } from '../../../../script.js';
+
+const API = '/api/plugins/st-snapshot/v1';
+const PANEL_ID = 'stsnap-panel';
+const OPEN_KEY = 'stsnap:open';
+let state = null;
+let timerId = null;
+
+const $ = (sel) => document.querySelector(sel);
+
+function toast(text, kind = 'info') {
+    if (window.toastr && typeof window.toastr[kind] === 'function') {
+        window.toastr[kind](text);
+        return;
+    }
+    console.log(`[Snapshot] ${text}`);
+}
+
+function fmtBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1073741824) return `${(n / 1048576).toFixed(1)} MB`;
+    return `${(n / 1073741824).toFixed(2)} GB`;
+}
+
+function fmtTime(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    const p = (v) => String(v).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+async function request(path, options = {}) {
+    const res = await fetch(`${API}${path}`, {
+        ...options,
+        headers: { ...getRequestHeaders(), ...(options.headers || {}) },
+    });
+    let payload = null;
+    try {
+        payload = await res.json();
+    } catch {
+        throw new Error(`HTTP ${res.status}`);
+    }
+    if (!payload?.ok) throw new Error(payload?.error || `HTTP ${res.status}`);
+    return payload.data;
+}
+
+function getStatus() {
+    return request('/status');
+}
+
+function post(path, body = {}) {
+    return request(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+    });
+}
+
+const TEMPLATE = `
+<summary class="stsnap-summary">
+    <span class="stsnap-title">酒馆快照</span>
+    <span class="stsnap-badge" id="stsnap-badge">检查中…</span>
+</summary>
+<div class="stsnap-body">
+    <div class="stsnap-desc">按账号独立备份 <code>data/&lt;账号&gt;/</code>，包含聊天、世界书、角色、设置、柏宝库 SQLite（柏宝书表格/向量）。恢复只覆盖当前账号。</div>
+
+    <div class="stsnap-grid">
+        <label class="stsnap-field">
+            <span>自动快照</span>
+            <input type="checkbox" id="stsnap-enabled">
+        </label>
+        <label class="stsnap-field">
+            <span>间隔（分钟）</span>
+            <input type="number" id="stsnap-interval" min="5" max="1440" step="5">
+        </label>
+        <label class="stsnap-field">
+            <span>空闲多久才自动存（秒）</span>
+            <input type="number" id="stsnap-idle" min="0" max="600" step="5">
+        </label>
+        <label class="stsnap-field">
+            <span>保留份数</span>
+            <input type="number" id="stsnap-retention" min="1" max="500">
+        </label>
+        <label class="stsnap-field">
+            <span>容量上限（MB）</span>
+            <input type="number" id="stsnap-maxmb" min="50" max="10240" step="50">
+        </label>
+    </div>
+
+    <details class="stsnap-cats" id="stsnap-cats">
+        <summary>备份范围</summary>
+        <div class="stsnap-cat-list" id="stsnap-cat-list"></div>
+    </details>
+
+    <div class="stsnap-actions">
+        <button class="menu_button" id="stsnap-save">保存设置</button>
+        <button class="menu_button" id="stsnap-now">立即快照</button>
+        <button class="menu_button" id="stsnap-refresh">刷新列表</button>
+    </div>
+
+    <div class="stsnap-meta" id="stsnap-meta"></div>
+    <div class="stsnap-hint" id="stsnap-hint" style="display:none"></div>
+
+    <div class="stsnap-table-wrap">
+        <table class="stsnap-table">
+            <thead>
+                <tr><th>时间</th><th>类型</th><th>体积</th><th>操作</th></tr>
+            </thead>
+            <tbody id="stsnap-rows">
+                <tr><td colspan="4" class="stsnap-empty">暂无快照</td></tr>
+            </tbody>
+        </table>
+    </div>
+    <div class="stsnap-note">恢复前会自动再存一份当前状态；恢复含柏宝库/设置/扩展的快照后需重启酒馆，只恢复聊天则刷新页面即可。</div>
+</div>
+`;
+
+function ensurePanel() {
+    if (document.getElementById(PANEL_ID)) return document.getElementById(PANEL_ID);
+    const container = document.getElementById('extensions_settings')
+        || document.getElementById('extensions_settings2')
+        || document.querySelector('#left-nav-panel .drawer-content');
+    if (!container) return null;
+
+    const block = document.createElement('details');
+    block.id = PANEL_ID;
+    block.className = 'stsnap-panel';
+    block.open = localStorage.getItem(OPEN_KEY) !== '0';
+    block.innerHTML = TEMPLATE;
+    block.addEventListener('toggle', () => {
+        localStorage.setItem(OPEN_KEY, block.open ? '1' : '0');
+    });
+    container.append(block);
+    bindEvents(block);
+    return block;
+}
+
+function bindEvents(root) {
+    root.querySelector('#stsnap-save').addEventListener('click', saveConfig);
+    root.querySelector('#stsnap-now').addEventListener('click', createNow);
+    root.querySelector('#stsnap-refresh').addEventListener('click', () => refresh(true));
+    root.querySelector('#stsnap-rows').addEventListener('click', onRowClick);
+}
+
+async function saveConfig() {
+    try {
+        const categories = {};
+        document.querySelectorAll('#stsnap-cat-list input[type=checkbox]').forEach((el) => {
+            categories[el.dataset.key] = el.checked;
+        });
+        const cfg = {
+            enabled: $('#stsnap-enabled').checked,
+            intervalMinutes: Number($('#stsnap-interval').value),
+            idleSeconds: Number($('#stsnap-idle').value),
+            retention: Number($('#stsnap-retention').value),
+            maxTotalMB: Number($('#stsnap-maxmb').value),
+            categories,
+        };
+        await post('/config', cfg);
+        toast('设置已保存', 'success');
+        await refresh();
+    } catch (error) {
+        toast(`保存失败：${error.message}`, 'error');
+    }
+}
+
+async function createNow() {
+    const btn = $('#stsnap-now');
+    btn.disabled = true;
+    btn.textContent = '备份中…';
+    try {
+        const snap = await post('/create');
+        const db = snap.databases?.length ? `，含 ${snap.databases.length} 个数据库` : '';
+        toast(`快照完成：${fmtBytes(snap.bytes)}${db}`, 'success');
+        await refresh();
+    } catch (error) {
+        toast(`快照失败：${error.message}`, 'error');
+    } finally {
+        btn.disabled = false;
+        btn.textContent = '立即快照';
+    }
+}
+
+async function onRowClick(event) {
+    const btn = event.target.closest('button[data-action]');
+    if (!btn) return;
+    const id = btn.dataset.id;
+    const action = btn.dataset.action;
+
+    if (action === 'download') {
+        window.open(`${API}/download?id=${encodeURIComponent(id)}`, '_blank');
+        return;
+    }
+
+    if (action === 'delete') {
+        if (!confirm(`删除快照 ${id}？此操作不可撤销。`)) return;
+        try {
+            await post('/delete', { id });
+            toast('已删除', 'success');
+            await refresh();
+        } catch (error) {
+            toast(`删除失败：${error.message}`, 'error');
+        }
+        return;
+    }
+
+    if (action === 'restore') {
+        const row = btn.closest('tr');
+        const when = row?.dataset.time || id;
+        if (!confirm(`把当前账号的数据回滚到 ${fmtTime(when)}？\n\n恢复前会自动再存一份当前状态，其他账号不受影响。`)) return;
+        btn.disabled = true;
+        btn.textContent = '恢复中…';
+        try {
+            const result = await post('/restore', { id });
+            toast(`已恢复 ${result.restored} 项`, 'success');
+            await refresh();
+            const tail = result.restartRequired
+                ? '恢复内容包含柏宝库/设置/扩展，请重启酒馆服务后再使用。'
+                : '请刷新页面。';
+            alert(`恢复完成。${tail}`);
+        } catch (error) {
+            toast(`恢复失败：${error.message}`, 'error');
+        } finally {
+            btn.disabled = false;
+            btn.textContent = '恢复';
+        }
+    }
+}
+
+function fillForm() {
+    const cfg = state.config;
+    $('#stsnap-enabled').checked = !!cfg.enabled;
+    $('#stsnap-interval').value = cfg.intervalMinutes;
+    $('#stsnap-idle').value = cfg.idleSeconds;
+    $('#stsnap-retention').value = cfg.retention;
+    $('#stsnap-maxmb').value = cfg.maxTotalMB;
+
+    const list = $('#stsnap-cat-list');
+    if (!list.dataset.ready) {
+        list.innerHTML = Object.entries(state.categories).map(([key, label]) => `
+            <label class="stsnap-cat">
+                <input type="checkbox" data-key="${key}">
+                <span>${label}</span>
+            </label>`).join('');
+        list.dataset.ready = '1';
+    }
+    list.querySelectorAll('input[type=checkbox]').forEach((el) => {
+        el.checked = !!cfg.categories?.[el.dataset.key];
+    });
+}
+
+function fillMeta() {
+    const next = state.config.enabled ? `下次约 ${fmtTime(state.nextRunAt)}` : '自动快照已关闭';
+    const db = state.databaseInfo
+        ? `　|　柏宝库 ${state.databaseInfo.count} 个库 / ${fmtBytes(state.databaseInfo.bytes)}`
+        : '';
+    const idle = state.config.idleSeconds > 0 ? `　|　空闲 ${state.config.idleSeconds}s 后打包` : '';
+    const disk = state.disk ? `　|　磁盘剩余 ${fmtBytes(state.disk.free)}` : '';
+    $('#stsnap-meta').textContent =
+        `账号 ${state.handle}　|　${state.snapshots.length} 份快照　|　共 ${fmtBytes(state.totalBytes)}${db}${idle}${disk}　|　${next}`;
+    const badge = $('#stsnap-badge');
+    badge.textContent = state.busy ? '正在备份…' : `已启用 v${state.version}`;
+    badge.classList.toggle('stsnap-badge-busy', !!state.busy);
+}
+
+function fillRows() {
+    const tbody = $('#stsnap-rows');
+    if (!state.snapshots.length) {
+        tbody.innerHTML = '<tr><td colspan="4" class="stsnap-empty">暂无快照，点“立即快照”创建一个</td></tr>';
+        return;
+    }
+    tbody.innerHTML = state.snapshots.map((snap) => {
+        const trigger = snap.trigger === 'manual' ? '手动' : snap.trigger === 'pre-restore' ? '恢复前' : '自动';
+        return `<tr data-time="${snap.createdAt}">
+            <td>${fmtTime(snap.createdAt)}</td>
+            <td>${trigger}</td>
+            <td>${fmtBytes(snap.bytes)}</td>
+            <td class="stsnap-ops">
+                <button class="menu_button stsnap-op" data-action="restore" data-id="${snap.id}">恢复</button>
+                <button class="menu_button stsnap-op" data-action="download" data-id="${snap.id}">下载</button>
+                <button class="menu_button stsnap-op" data-action="delete" data-id="${snap.id}">删除</button>
+            </td>
+        </tr>`;
+    }).join('');
+}
+
+async function refresh(showToast = false) {
+    try {
+        state = await getStatus();
+    } catch (error) {
+        const badge = $('#stsnap-badge');
+        if (badge) {
+            badge.textContent = '服务未就绪';
+            badge.classList.add('stsnap-badge-error');
+        }
+        const hint = $('#stsnap-hint');
+        if (hint) {
+            hint.style.display = 'block';
+            hint.innerHTML = '服务端组件未安装或未启用：把本仓库克隆到 <code>plugins/st-snapshot</code> 后重启酒馆，面板会自动出现在这里。';
+        }
+        if (showToast) toast(`读取失败：${error.message}`, 'error');
+        return;
+    }
+    const hint = $('#stsnap-hint');
+    if (hint) hint.style.display = 'none';
+    fillForm();
+    fillMeta();
+    fillRows();
+    if (showToast) toast('已刷新', 'success');
+}
+
+async function init() {
+    const panel = ensurePanel();
+    if (!panel) {
+        setTimeout(init, 1000);
+        return;
+    }
+    await refresh();
+    if (timerId) clearInterval(timerId);
+    timerId = setInterval(() => {
+        if (!document.getElementById(PANEL_ID)) {
+            clearInterval(timerId);
+            timerId = null;
+            return;
+        }
+        refresh().catch(() => {});
+    }, 60000);
+}
+
+jQuery(() => {
+    setTimeout(init, 800);
+});

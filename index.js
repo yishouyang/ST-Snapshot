@@ -1,0 +1,798 @@
+// 酒馆快照 / SillyTavern Snapshot
+// 服务端插件 + 前端面板（同一仓库双用途）。
+// v1.1：SQLite 热备份、低优先级 IO、空闲检测、全局串行队列、自动部署前端面板。
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SERVER_DIR = path.resolve(__dirname, '..', '..');
+const DATA_DIR = path.join(SERVER_DIR, 'data');
+const PUBLIC_DIR = path.join(SERVER_DIR, 'public');
+const UI_TARGET = path.join(PUBLIC_DIR, 'scripts', 'extensions', 'third-party', 'st-snapshot-ui');
+
+const PLUGIN_ID = 'st-snapshot';
+const VERSION = '1.1.0';
+const TICK_MS = 30_000;
+const SNAP_PREFIX = 'snap-';
+const MAX_KEEP_HARD = 1000;
+
+const HAS_NICE = fs.existsSync('/usr/bin/nice');
+const HAS_IONICE = fs.existsSync('/usr/bin/ionice');
+
+export const info = {
+    id: PLUGIN_ID,
+    name: '酒馆快照',
+    description: '按用户独立的本地快照：定时打包 data/<用户>（含柏宝书/柏宝库 SQLite），可查看、下载、恢复，恢复不会影响其他账号。',
+};
+
+const CATEGORIES = {
+    chats: '聊天记录（含柏宝书 baibai_book / variables）',
+    worlds: '世界书',
+    characters: '角色卡',
+    settings: '设置与预设',
+    extensions: '扩展配置与脚本',
+    baibaoku: '柏宝库数据库（柏宝书表格/向量）',
+    media: '背景与头像',
+    backups: '酒馆自带聊天备份',
+    other: '其他数据',
+};
+
+const DEFAULT_CATEGORIES = {
+    chats: true,
+    worlds: true,
+    characters: true,
+    settings: true,
+    extensions: true,
+    baibaoku: true,
+    media: true,
+    backups: false,
+    other: true,
+};
+
+const DEFAULT_CONFIG = {
+    enabled: true,
+    intervalMinutes: 60,
+    idleSeconds: 45,
+    retention: 24,
+    maxTotalMB: 2048,
+    categories: { ...DEFAULT_CATEGORIES },
+};
+
+const CATEGORY_BY_NAME = new Map([
+    ['chats', 'chats'],
+    ['worlds', 'worlds'],
+    ['characters', 'characters'],
+    ['settings.json', 'settings'],
+    ['OpenAI Settings', 'settings'],
+    ['context', 'settings'],
+    ['instruct', 'settings'],
+    ['sysprompt', 'settings'],
+    ['themes', 'settings'],
+    ['QuickReplies', 'settings'],
+    ['reasoning', 'settings'],
+    ['NovelAI Settings', 'settings'],
+    ['TextGen Settings', 'settings'],
+    ['KoboldAI Settings', 'settings'],
+    ['movingUI', 'settings'],
+    ['extensions', 'extensions'],
+    ['baibaoku', 'baibaoku'],
+    ['backgrounds', 'media'],
+    ['User Avatars', 'media'],
+    ['thumbnails', 'media'],
+    ['backups', 'backups'],
+]);
+
+const inflight = new Map();
+let queueTail = Promise.resolve();
+let queueDepth = 0;
+let timer = null;
+let DatabaseSyncCtor = null;
+
+function clone(obj) {
+    return JSON.parse(JSON.stringify(obj));
+}
+
+function isDir(p) {
+    try {
+        return fs.statSync(p).isDirectory();
+    } catch {
+        return false;
+    }
+}
+
+function classify(name) {
+    return CATEGORY_BY_NAME.get(name) || 'other';
+}
+
+function snapRoot(userRoot) {
+    return path.join(userRoot, 'snapshots');
+}
+
+function configPath(userRoot) {
+    return path.join(snapRoot(userRoot), 'config.json');
+}
+
+function normalizeConfig(raw) {
+    const cfg = clone(DEFAULT_CONFIG);
+    if (!raw || typeof raw !== 'object') return cfg;
+
+    if (typeof raw.enabled === 'boolean') cfg.enabled = raw.enabled;
+
+    const interval = Number(raw.intervalMinutes);
+    if (Number.isFinite(interval)) cfg.intervalMinutes = Math.min(1440, Math.max(5, Math.round(interval)));
+
+    const idle = Number(raw.idleSeconds);
+    if (Number.isFinite(idle)) cfg.idleSeconds = Math.min(600, Math.max(0, Math.round(idle)));
+
+    const retention = Number(raw.retention);
+    if (Number.isFinite(retention)) cfg.retention = Math.min(MAX_KEEP_HARD, Math.max(1, Math.round(retention)));
+
+    const maxMB = Number(raw.maxTotalMB);
+    if (Number.isFinite(maxMB)) cfg.maxTotalMB = Math.min(10240, Math.max(50, Math.round(maxMB)));
+
+    if (raw.categories && typeof raw.categories === 'object') {
+        for (const key of Object.keys(DEFAULT_CATEGORIES)) {
+            if (typeof raw.categories[key] === 'boolean') cfg.categories[key] = raw.categories[key];
+        }
+    }
+    return cfg;
+}
+
+async function loadConfig(userRoot) {
+    try {
+        const raw = JSON.parse(await fsp.readFile(configPath(userRoot), 'utf8'));
+        return normalizeConfig(raw);
+    } catch {
+        return normalizeConfig(null);
+    }
+}
+
+async function saveConfig(userRoot, cfg) {
+    const normalized = normalizeConfig(cfg);
+    await fsp.mkdir(snapRoot(userRoot), { recursive: true });
+    const tmp = `${configPath(userRoot)}.tmp`;
+    await fsp.writeFile(tmp, JSON.stringify(normalized, null, 2), 'utf8');
+    await fsp.rename(tmp, configPath(userRoot));
+    return normalized;
+}
+
+function tarCommand(args) {
+    if (HAS_IONICE) return ['ionice', '-c', '3', 'nice', '-n', '10', 'tar', ...args];
+    if (HAS_NICE) return ['nice', '-n', '10', 'tar', ...args];
+    return ['tar', ...args];
+}
+
+function runTar(args) {
+    return new Promise((resolve, reject) => {
+        const cmd = tarCommand(args);
+        const child = spawn(cmd[0], cmd.slice(1), { stdio: ['ignore', 'ignore', 'pipe'] });
+        let stderr = '';
+        child.stderr.on('data', (chunk) => {
+            stderr += chunk.toString();
+            if (stderr.length > 4000) stderr = stderr.slice(-4000);
+        });
+        child.on('error', reject);
+        child.on('close', (code) => {
+            // GNU tar 退出码 1 = 读取期间文件发生变化，对在线快照属正常
+            if (code === 0 || code === 1) resolve({ code, stderr });
+            else reject(new Error(`tar exited with ${code}: ${stderr.slice(0, 800)}`));
+        });
+    });
+}
+
+function collectEntries(userRoot, cfg) {
+    const entries = [];
+    let names = [];
+    try {
+        names = fs.readdirSync(userRoot);
+    } catch {
+        return entries;
+    }
+    for (const name of names) {
+        if (name === 'snapshots') continue;
+        if (name.startsWith('.')) continue;
+        const category = classify(name);
+        if (!cfg.categories[category]) continue;
+        entries.push(name);
+    }
+    return entries;
+}
+
+function randomSuffix() {
+    return Math.random().toString(36).slice(2, 6);
+}
+
+function stamp(date = new Date()) {
+    const p = (n, l = 2) => String(n).padStart(l, '0');
+    return `${date.getFullYear()}${p(date.getMonth() + 1)}${p(date.getDate())}-${p(date.getHours())}${p(date.getMinutes())}${p(date.getSeconds())}`;
+}
+
+function safeSize(p) {
+    try {
+        return fs.statSync(p).size;
+    } catch {
+        return 0;
+    }
+}
+
+// ---------- 快照暂存：硬链接普通文件 + SQLite 一致化 ----------
+
+function linkTree(src, dst) {
+    const st = fs.lstatSync(src);
+    if (st.isDirectory()) {
+        fs.mkdirSync(dst, { recursive: true });
+        for (const name of fs.readdirSync(src)) {
+            linkTree(path.join(src, name), path.join(dst, name));
+        }
+        return;
+    }
+    if (st.isSymbolicLink()) {
+        fs.symlinkSync(fs.readlinkSync(src), dst);
+        return;
+    }
+    try {
+        fs.linkSync(src, dst);
+    } catch {
+        fs.copyFileSync(src, dst);
+    }
+}
+
+async function loadDatabaseCtor() {
+    if (DatabaseSyncCtor !== null) return DatabaseSyncCtor;
+    try {
+        const mod = await import('node:sqlite');
+        DatabaseSyncCtor = mod.DatabaseSync || false;
+    } catch {
+        DatabaseSyncCtor = false;
+    }
+    return DatabaseSyncCtor;
+}
+
+async function serializeDatabase(file, dst) {
+    const Ctor = await loadDatabaseCtor();
+    if (!Ctor) throw new Error('node:sqlite 不可用');
+    let lastError = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+        let db = null;
+        try {
+            db = new Ctor(file, { readOnly: true });
+            const data = db.serialize();
+            await fsp.writeFile(dst, Buffer.from(data));
+            return true;
+        } catch (error) {
+            lastError = error;
+            await new Promise((resolve) => setTimeout(resolve, 200 * (attempt + 1)));
+        } finally {
+            try { db?.close(); } catch { /* ignore */ }
+        }
+    }
+    throw lastError;
+}
+
+async function stageBaibaoku(src, dst) {
+    const st = fs.lstatSync(src);
+    if (st.isDirectory()) {
+        await fsp.mkdir(dst, { recursive: true });
+        for (const name of fs.readdirSync(src)) {
+            await stageBaibaoku(path.join(src, name), path.join(dst, name));
+        }
+        return;
+    }
+    if (st.isSymbolicLink()) {
+        fs.symlinkSync(fs.readlinkSync(src), dst);
+        return;
+    }
+    if (/\.sqlite-wal$/.test(src) || /\.sqlite-shm$/.test(src)) {
+        // SQLite 主文件已经序列化为一致副本，WAL/SHM 不再需要
+        return;
+    }
+    if (/\.sqlite$/.test(src)) {
+        try {
+            await serializeDatabase(src, dst);
+            return;
+        } catch (error) {
+            console.warn(`[Snapshot] SQLite 序列化失败，改为原样复制: ${src} (${error?.message || error})`);
+            for (const suffix of ['', '-wal', '-shm']) {
+                const part = `${src}${suffix}`;
+                const target = `${dst}${suffix}`;
+                if (fs.existsSync(part)) {
+                    try { fs.linkSync(part, target); } catch { fs.copyFileSync(part, target); }
+                }
+            }
+            return;
+        }
+    }
+    try {
+        fs.linkSync(src, dst);
+    } catch {
+        fs.copyFileSync(src, dst);
+    }
+}
+
+async function buildStage(userRoot, entries, stageDir) {
+    await fsp.mkdir(stageDir, { recursive: true });
+    for (const name of entries) {
+        const src = path.join(userRoot, name);
+        const dst = path.join(stageDir, name);
+        if (name === 'baibaoku') {
+            await stageBaibaoku(src, dst);
+        } else {
+            linkTree(src, dst);
+        }
+    }
+}
+
+function listDatabases(stageDir) {
+    const dir = path.join(stageDir, 'baibaoku', 'databases');
+    let names = [];
+    try {
+        names = fs.readdirSync(dir);
+    } catch {
+        return [];
+    }
+    return names.filter((n) => n.endsWith('.sqlite')).map((n) => ({
+        name: n,
+        bytes: safeSize(path.join(dir, n)),
+    }));
+}
+
+// ---------- 活跃度 ----------
+
+function newestMtime(dir, depth = 2) {
+    let newest = 0;
+    let entries = [];
+    try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+        return newest;
+    }
+    for (const entry of entries) {
+        const p = path.join(dir, entry.name);
+        try {
+            const m = fs.statSync(p).mtimeMs;
+            if (m > newest) newest = m;
+            if (entry.isDirectory() && depth > 0) {
+                const inner = newestMtime(p, depth - 1);
+                if (inner > newest) newest = inner;
+            }
+        } catch { /* ignore */ }
+    }
+    return newest;
+}
+
+function lastActivityMs(userRoot) {
+    let newest = 0;
+    for (const rel of ['settings.json', 'chats', path.join('baibaoku', 'databases')]) {
+        const p = path.join(userRoot, rel);
+        try {
+            const m = fs.statSync(p).mtimeMs;
+            if (m > newest) newest = m;
+            if (isDir(p)) {
+                const inner = newestMtime(p, 2);
+                if (inner > newest) newest = inner;
+            }
+        } catch { /* ignore */ }
+    }
+    return newest;
+}
+
+// ---------- 快照列表 ----------
+
+async function listSnapshots(userRoot) {
+    const dir = snapRoot(userRoot);
+    let names = [];
+    try {
+        names = await fsp.readdir(dir);
+    } catch {
+        return [];
+    }
+    const out = [];
+    for (const name of names) {
+        if (!name.startsWith(SNAP_PREFIX) || name.startsWith('.')) continue;
+        try {
+            const meta = JSON.parse(await fsp.readFile(path.join(dir, name, 'meta.json'), 'utf8'));
+            const archive = path.join(dir, name, 'data.tar.gz');
+            out.push({
+                id: name,
+                createdAt: meta.createdAt,
+                trigger: meta.trigger || 'auto',
+                bytes: safeSize(archive),
+                entries: meta.entries || 0,
+                items: meta.items || [],
+                databases: meta.databases || [],
+                version: meta.version || '',
+                durationMs: meta.durationMs || 0,
+            });
+        } catch {
+            // 未完成或损坏的快照目录跳过
+        }
+    }
+    out.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    return out;
+}
+
+async function latestSnapshotAt(userRoot) {
+    const list = await listSnapshots(userRoot);
+    return list[0]?.createdAt || null;
+}
+
+async function cleanupSnapshots(userRoot, cfg, protectId = null) {
+    const dir = snapRoot(userRoot);
+    const list = await listSnapshots(userRoot);
+    const keep = Math.max(1, Math.min(MAX_KEEP_HARD, cfg.retention));
+    const totalLimit = cfg.maxTotalMB * 1024 * 1024;
+
+    let total = list.reduce((sum, item) => sum + item.bytes, 0);
+    const deleted = [];
+
+    for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (item.id === protectId) continue;
+        const overCount = i >= keep;
+        const overSize = total > totalLimit && i > 0;
+        if (!overCount && !overSize) continue;
+        try {
+            await fsp.rm(path.join(dir, item.id), { recursive: true, force: true });
+            total -= item.bytes;
+            deleted.push(item.id);
+        } catch (error) {
+            console.warn(`[Snapshot] 清理 ${item.id} 失败:`, error?.message || error);
+        }
+    }
+    return deleted;
+}
+
+function enqueue(task) {
+    queueDepth++;
+    const run = queueTail.then(task, task);
+    queueTail = run.catch(() => {}).finally(() => { queueDepth--; });
+    return run;
+}
+
+async function createSnapshot(userRoot, handle, trigger = 'auto', protectId = null) {
+    if (inflight.has(handle)) return inflight.get(handle);
+
+    const task = enqueue(async () => {
+        const cfg = await loadConfig(userRoot);
+        const entries = collectEntries(userRoot, cfg);
+        if (entries.length === 0) {
+            throw new Error('没有可备份的数据（请检查分类开关）');
+        }
+
+        const dir = snapRoot(userRoot);
+        await fsp.mkdir(dir, { recursive: true });
+
+        const id = `${SNAP_PREFIX}${stamp()}-${randomSuffix()}`;
+        const snapDir = path.join(dir, id);
+        await fsp.mkdir(snapDir, { recursive: false });
+
+        const stageDir = path.join(userRoot, `.snap-stage-${id}`);
+        const tmp = path.join(snapDir, 'data.tar.gz.tmp');
+        const archive = path.join(snapDir, 'data.tar.gz');
+        const started = Date.now();
+
+        try {
+            await buildStage(userRoot, entries, stageDir);
+            const databases = listDatabases(stageDir);
+            await runTar(['-cf', tmp, '-I', 'gzip -1', '-C', stageDir, ...entries]);
+            await fsp.rename(tmp, archive);
+            await fsp.rm(stageDir, { recursive: true, force: true });
+
+            const meta = {
+                id,
+                handle,
+                createdAt: new Date().toISOString(),
+                trigger,
+                bytes: safeSize(archive),
+                entries: entries.length,
+                items: entries.slice(0, 50),
+                databases,
+                version: VERSION,
+                durationMs: Date.now() - started,
+            };
+            await fsp.writeFile(path.join(snapDir, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');
+
+            await cleanupSnapshots(userRoot, cfg, protectId);
+            console.log(`[Snapshot] ${handle} ${id} ${(meta.bytes / 1048576).toFixed(1)}MB ${databases.length}db (${trigger})`);
+            return { ...meta, id };
+        } catch (error) {
+            await fsp.rm(snapDir, { recursive: true, force: true }).catch(() => {});
+            throw error;
+        } finally {
+            await fsp.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+        }
+    }).finally(() => {
+        inflight.delete(handle);
+    });
+
+    inflight.set(handle, task);
+    return task;
+}
+
+async function restoreSnapshot(userRoot, handle, id) {
+    if (!/^snap-\d{8}-\d{6}-[a-z0-9]{2,8}$/.test(id)) {
+        throw new Error('快照 ID 不合法');
+    }
+    const snapDir = path.join(snapRoot(userRoot), id);
+    const meta = JSON.parse(await fsp.readFile(path.join(snapDir, 'meta.json'), 'utf8'));
+    if (meta.handle && meta.handle !== handle) {
+        throw new Error('这份快照不属于当前账号');
+    }
+    const archive = path.join(snapDir, 'data.tar.gz');
+    if (!fs.existsSync(archive)) throw new Error('快照文件缺失');
+
+    const ts = stamp();
+    const tmpDir = path.join(userRoot, `.restore-tmp-${ts}`);
+    const oldDir = path.join(userRoot, `.restore-old-${ts}`);
+    await fsp.mkdir(tmpDir, { recursive: true });
+
+    // 先解包到临时目录，确认快照可用后再动线上数据
+    await runTar(['-xzf', archive, '-C', tmpDir]);
+
+    // 再给当前状态留一份“恢复前快照”，恢复错了还能退回来（保护正在恢复的这份不被清理）
+    const safety = await createSnapshot(userRoot, handle, 'pre-restore', id).catch((error) => {
+        console.warn('[Snapshot] 恢复前快照失败:', error?.message || error);
+        return null;
+    });
+
+    const items = await fsp.readdir(tmpDir);
+    await fsp.mkdir(oldDir, { recursive: true });
+
+    let restored = 0;
+    for (const item of items) {
+        const source = path.join(tmpDir, item);
+        const target = path.join(userRoot, item);
+        if (fs.existsSync(target)) {
+            await fsp.rename(target, path.join(oldDir, item));
+        }
+        await fsp.rename(source, target);
+        restored++;
+    }
+
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+
+    return {
+        id,
+        restored,
+        items,
+        safetySnapshot: safety?.id || null,
+        oldDataDir: oldDir,
+        restartRequired: items.includes('baibaoku') || items.includes('settings.json') || items.includes('extensions'),
+    };
+}
+
+// ---------- API ----------
+
+function handleUser(req) {
+    const user = req.user;
+    if (!user?.directories?.root) {
+        const error = new Error('未登录或无法确定用户目录');
+        error.status = 401;
+        throw error;
+    }
+    return {
+        root: user.directories.root,
+        handle: user.profile?.handle || path.basename(user.directories.root),
+    };
+}
+
+function ok(res, data) {
+    res.json({ ok: true, data });
+}
+
+function wrap(fn) {
+    return async (req, res) => {
+        try {
+            await fn(req, res);
+        } catch (error) {
+            const status = error?.status || 500;
+            console.warn('[Snapshot] API 错误:', error?.message || error);
+            res.status(status).json({ ok: false, error: error?.message || String(error) });
+        }
+    };
+}
+
+function databaseInfo(userRoot) {
+    const dir = path.join(userRoot, 'baibaoku', 'databases');
+    let names = [];
+    try {
+        names = fs.readdirSync(dir);
+    } catch {
+        return { count: 0, bytes: 0, names: [] };
+    }
+    const databases = names.filter((n) => n.endsWith('.sqlite')).map((n) => ({
+        name: n,
+        bytes: safeSize(path.join(dir, n)),
+    }));
+    return {
+        count: databases.length,
+        bytes: databases.reduce((sum, x) => sum + x.bytes, 0),
+        names: databases.map((x) => x.name),
+    };
+}
+
+function registerApi(router) {
+    router.get('/v1/status', wrap(async (req, res) => {
+        const { root, handle } = handleUser(req);
+        const cfg = await loadConfig(root);
+        const list = await listSnapshots(root);
+        const latestAt = list[0]?.createdAt || null;
+        const nextRunAt = cfg.enabled
+            ? new Date((latestAt ? Date.parse(latestAt) : Date.now()) + cfg.intervalMinutes * 60000).toISOString()
+            : null;
+        let disk = null;
+        try {
+            const st = fs.statfsSync(root);
+            disk = { free: st.bavail * st.bsize, total: st.blocks * st.bsize };
+        } catch { /* ignore */ }
+        const active = lastActivityMs(root);
+
+        ok(res, {
+            installed: true,
+            version: VERSION,
+            handle,
+            config: cfg,
+            categories: CATEGORIES,
+            defaults: DEFAULT_CONFIG,
+            snapshots: list,
+            totalBytes: list.reduce((sum, x) => sum + x.bytes, 0),
+            latestAt,
+            nextRunAt,
+            disk,
+            busy: inflight.has(handle),
+            queueDepth,
+            lastActivityAt: active ? new Date(active).toISOString() : null,
+            databaseInfo: databaseInfo(root),
+        });
+    }));
+
+    router.post('/v1/config', wrap(async (req, res) => {
+        const { root } = handleUser(req);
+        const cfg = await saveConfig(root, req.body || {});
+        ok(res, { config: cfg });
+    }));
+
+    router.post('/v1/create', wrap(async (req, res) => {
+        const { root, handle } = handleUser(req);
+        const snap = await createSnapshot(root, handle, 'manual');
+        ok(res, snap);
+    }));
+
+    router.post('/v1/list', wrap(async (req, res) => {
+        const { root } = handleUser(req);
+        const list = await listSnapshots(root);
+        ok(res, { snapshots: list });
+    }));
+
+    router.post('/v1/restore', wrap(async (req, res) => {
+        const { root, handle } = handleUser(req);
+        const id = String(req.body?.id || '');
+        const result = await restoreSnapshot(root, handle, id);
+        ok(res, result);
+    }));
+
+    router.post('/v1/delete', wrap(async (req, res) => {
+        const { root } = handleUser(req);
+        const id = String(req.body?.id || '');
+        if (!/^snap-\d{8}-\d{6}-[a-z0-9]{2,8}$/.test(id)) throw new Error('快照 ID 不合法');
+        await fsp.rm(path.join(snapRoot(root), id), { recursive: true, force: true });
+        ok(res, { id });
+    }));
+
+    router.get('/v1/download', wrap(async (req, res) => {
+        const { root, handle } = handleUser(req);
+        const id = String(req.query?.id || '');
+        if (!/^snap-\d{8}-\d{6}-[a-z0-9]{2,8}$/.test(id)) throw new Error('快照 ID 不合法');
+        const snapDir = path.join(snapRoot(root), id);
+        const meta = JSON.parse(await fsp.readFile(path.join(snapDir, 'meta.json'), 'utf8'));
+        if (meta.handle && meta.handle !== handle) throw new Error('这份快照不属于当前账号');
+        const archive = path.join(snapDir, 'data.tar.gz');
+        if (!fs.existsSync(archive)) throw new Error('快照文件缺失');
+        res.setHeader('Content-Type', 'application/gzip');
+        res.setHeader('Content-Disposition', `attachment; filename="${id}.tar.gz"`);
+        fs.createReadStream(archive).pipe(res);
+    }));
+}
+
+// ---------- 自动部署前端面板 ----------
+
+function findExistingUi() {
+    const base = path.join(PUBLIC_DIR, 'scripts', 'extensions', 'third-party');
+    let dirs = [];
+    try {
+        dirs = fs.readdirSync(base);
+    } catch {
+        return null;
+    }
+    for (const dir of dirs) {
+        const manifestPath = path.join(base, dir, 'manifest.json');
+        try {
+            const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+            if (manifest.display_name === '酒馆快照' || dir === 'st-snapshot-ui') return path.join(base, dir);
+        } catch { /* ignore */ }
+    }
+    return null;
+}
+
+async function deployUiIfNeeded() {
+    if (findExistingUi()) return;
+    const sources = [
+        [path.join(__dirname, 'manifest.json'), path.join(UI_TARGET, 'manifest.json')],
+        [path.join(__dirname, 'extension.js'), path.join(UI_TARGET, 'extension.js')],
+        [path.join(__dirname, 'style.css'), path.join(UI_TARGET, 'style.css')],
+    ];
+    if (!fs.existsSync(sources[1][0])) return;
+    try {
+        await fsp.mkdir(UI_TARGET, { recursive: true });
+        for (const [src, dst] of sources) {
+            await fsp.copyFile(src, dst);
+        }
+        console.log(`[Snapshot] 已部署前端面板到 ${UI_TARGET}`);
+    } catch (error) {
+        console.warn('[Snapshot] 部署前端面板失败:', error?.message || error);
+    }
+}
+
+// ---------- 定时器 ----------
+
+async function tick() {
+    let names = [];
+    try {
+        names = await fsp.readdir(DATA_DIR);
+    } catch {
+        return;
+    }
+    for (const name of names) {
+        if (name.startsWith('_') || name.startsWith('.')) continue;
+        const root = path.join(DATA_DIR, name);
+        if (!isDir(root)) continue;
+        const hasSettings = fs.existsSync(path.join(root, 'settings.json'));
+        const hasChats = isDir(path.join(root, 'chats'));
+        if (!hasSettings && !hasChats) continue;
+        if (inflight.has(name)) continue;
+
+        const cfg = await loadConfig(root);
+        if (!cfg.enabled) continue;
+
+        const latestAt = await latestSnapshotAt(root);
+        const intervalMs = cfg.intervalMinutes * 60000;
+        const age = latestAt ? Date.now() - Date.parse(latestAt) : Infinity;
+        if (age < intervalMs) continue;
+
+        // 有活跃写入时推迟；但如果已经拖过一个完整周期，则强制存一份
+        const idleMs = cfg.idleSeconds * 1000;
+        if (idleMs > 0) {
+            const active = lastActivityMs(root);
+            if (active && Date.now() - active < idleMs && age < intervalMs * 2) {
+                continue;
+            }
+        }
+
+        try {
+            await createSnapshot(root, name, 'auto');
+        } catch (error) {
+            console.warn(`[Snapshot] ${name} 自动快照失败:`, error?.message || error);
+        }
+    }
+}
+
+export async function init(router) {
+    registerApi(router);
+    await deployUiIfNeeded();
+    if (!timer) {
+        timer = setInterval(() => { tick().catch(() => {}); }, TICK_MS);
+        timer.unref?.();
+        setTimeout(() => { tick().catch(() => {}); }, 5000).unref?.();
+    }
+    console.log('[Snapshot] 酒馆快照插件已加载，数据目录:', DATA_DIR);
+}
+
+export async function exit() {
+    if (timer) {
+        clearInterval(timer);
+        timer = null;
+    }
+}

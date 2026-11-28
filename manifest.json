@@ -1,0 +1,11 @@
+{
+    "display_name": "酒馆快照",
+    "loading_order": 100,
+    "requires": [],
+    "optional": [],
+    "js": "extension.js",
+    "css": "style.css",
+    "author": "local",
+    "version": "1.1.0",
+    "homePage": ""
+}
