@@ -798,7 +798,7 @@ function bindDrag() {
 // ---------- 魔法棒入口 ----------
 
 function injectWand() {
-    const tryInject = () => {
+    const ensure = () => {
         const menu = document.getElementById('extensionsMenu');
         if (!menu) return false;
         if (document.getElementById('stsnap-guard-wand')) return true;
@@ -814,8 +814,9 @@ function injectWand() {
         menu.append(item);
         return true;
     };
-    if (tryInject()) return;
-    const timer = setInterval(() => { if (tryInject()) clearInterval(timer); }, 600);
+    ensure();
+    // 自愈：酒馆可能重建魔杖菜单，入口被抹掉时补回（轻量轮询）
+    setInterval(ensure, 2000);
 }
 
 // ---------- 抽屉里的精简入口（保留可发现性） ----------
