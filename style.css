@@ -511,7 +511,8 @@
     position: fixed;
     right: 18px;
     bottom: 70px;
-    z-index: 31000;
+    z-index: 2147483000;
+    isolation: isolate;
     width: 420px;
     max-width: calc(100vw - 24px);
     max-height: 78vh;
@@ -626,14 +627,21 @@
 
 @media (max-width: 768px) {
     .stsnap-g-float {
-        right: 0; left: 0; bottom: 0;
+        right: 0; left: 0; top: 0; bottom: 0;
         width: 100%; max-width: 100%;
-        max-height: 82vh;
-        border-radius: 16px 16px 0 0;
+        height: 100vh;
+        height: 100dvh; max-height: none;
+        border-radius: 0;
         transform: translateY(100%);
+        transition: transform 0.22s ease, opacity 0.22s ease;
     }
     .stsnap-g-float.open { transform: translateY(0); }
-    .stsnap-g-head { cursor: default; }
+    .stsnap-g-head {
+        cursor: default;
+        padding-top: calc(10px + env(safe-area-inset-top, 0px));
+        flex-wrap: wrap;
+    }
+    .stsnap-g-body { padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); overscroll-behavior: contain; }
     .stsnap-g-actions .menu_button { flex: 1 1 100%; }
     .stsnap-g-bb-actions .menu_button { flex: 1 1 100%; }
 }

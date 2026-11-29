@@ -23,6 +23,8 @@ let ctx = null;
 let post = null;
 let toast = null;
 let drawerRoot = null;
+let closeRequested = false;
+let openWatchdog = null;
 let enabled = localStorage.getItem(GUARD_ENABLED_KEY) !== '0';
 let captureTimer = null;
 let currentKey = null;
@@ -762,6 +764,8 @@ const PANEL_HTML = `
 function isMobile() { return window.matchMedia('(max-width: 768px)').matches; }
 
 function openPanel() {
+    closeRequested = false;
+    log('打开聊天守护面板', 'info');
     if (panelEl) { panelEl.classList.add('open'); refreshPanel(); return; }
     panelEl = document.createElement('div');
     panelEl.id = PANEL_ID;
@@ -811,9 +815,22 @@ function openPanel() {
     bindDrag();
     requestAnimationFrame(() => panelEl.classList.add('open'));
     refreshPanel();
+    // 移动端兜底：打开后 1.4 秒内若被外部（菜单动画/遮罩/幽灵点击）关掉或不可见，强制拉回
+    clearTimeout(openWatchdog);
+    openWatchdog = setTimeout(() => {
+        if (!panelEl || closeRequested) return;
+        const rect = panelEl.getBoundingClientRect();
+        const visible = panelEl.classList.contains('open') && rect.height > 10 && rect.top < window.innerHeight - 10;
+        if (!visible) {
+            panelEl.classList.add('open');
+            panelEl.style.opacity = '1';
+            panelEl.style.transform = isMobile() ? 'translateY(0)' : 'translateY(0) scale(1)';
+            log('面板被外部关闭/遮挡，已自动恢复', 'warn');
+        }
+    }, 1400);
 }
 
-function closePanel() { panelEl?.classList.remove('open'); }
+function closePanel() { closeRequested = true; panelEl?.classList.remove('open'); log('用户关闭面板', 'info'); }
 
 function refreshPanel() {
     renderStatus(lastVerify);
@@ -875,11 +892,25 @@ function injectWand() {
         item.className = 'extension_container interactable';
         item.tabIndex = 0;
         item.innerHTML = '<a id="stsnap-guard-wand" class="list-group-item" href="#" title="聊天守护"><i class="fa-solid fa-shield-heart"></i><span>聊天守护</span></a>';
-        item.addEventListener('click', (e) => {
-            e.preventDefault();
-            openPanel();
-            const m = document.getElementById('extensionsMenu'); if (m) m.style.display = 'none';
-        });
+        let openedAt = 0;
+        const fire = (e) => {
+            if (e) { e.preventDefault(); e.stopPropagation(); }
+            const now = Date.now();
+            if (now - openedAt < 500) return;   // 触摸 + 合成 click 双触发去重
+            openedAt = now;
+            try { openPanel(); } catch (err) {
+                console.error('[stsnap] openPanel failed', err);
+                panelEl?.remove?.();
+                panelEl = null;
+            }
+            // 延后隐藏菜单：先让本次手势的 touchend 落在原元素上，避免合成点击落到面板上
+            setTimeout(() => {
+                const m = document.getElementById('extensionsMenu');
+                if (m) m.style.display = 'none';
+            }, 80);
+        };
+        item.addEventListener('pointerup', fire);
+        item.addEventListener('click', fire);
         menu.append(item);
         return true;
     };

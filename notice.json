@@ -1,7 +1,7 @@
 {
-  "version": "1.5.2",
-  "title": "v1.5.2 更新通告",
+  "version": "1.5.3",
+  "title": "v1.5.3 更新通告",
   "publishedAt": "2026-11-29T14:10:00Z",
   "url": "https://github.com/yishouyang/ST-Snapshot/releases",
-  "notes": "v1.5.2\n\n新增\n- 更新通告：面板顶部与魔法棒入口提示新版本，可查看更新内容并一键打开发布页。\n\n修复\n- 更新插件后「聊天守护」入口消失、面板打不开：manifest 与模块导入加缓存戳，浏览器不再复用旧代码。\n- 魔法棒入口自愈：菜单重建后 2 秒内自动补回。\n\n说明\n- 更新检查 6 小时缓存一次，只访问 api.github.com 与 raw.githubusercontent.com，不上传任何数据。\n- 想广播新版本：把本文件 version/notes 改成新版本号并推到 main 分支即可，无需发 Release。"
+  "notes": "v1.5.3\n\n新增\n- 更新通告：面板标题栏与魔法棒入口提示新版本，可查看更新内容并打开发布页。\n\n修复\n- 手机端点聊天守护闪一下就消失：面板改为整屏铺满、层级提到最上层，打开后 1.4 秒自动兜底。\n- 更新后入口消失：manifest 与模块导入加缓存戳，魔法棒入口自动补回。"
 }

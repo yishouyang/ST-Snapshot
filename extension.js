@@ -1,5 +1,5 @@
 import { getRequestHeaders } from '../../../../script.js';
-import { initGuard } from './guard.js?v=1.5.2';
+import { initGuard } from './guard.js?v=1.5.3';
 
 const API = '/api/plugins/st-snapshot/v1';
 const PANEL_ID = 'stsnap-panel';
