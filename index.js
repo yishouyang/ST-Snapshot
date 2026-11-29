@@ -903,7 +903,8 @@ function listSqliteNames(dir) {
     return out;
 }
 
-async function guardListDir(dir, prefix) {    let names = [];
+async function guardListDir(dir, prefix) {
+    let names = [];
     try {
         names = await fsp.readdir(dir);
     } catch {
@@ -920,6 +921,7 @@ async function guardListDir(dir, prefix) {    let names = [];
                 capturedAt: data.capturedAt || null,
                 floors: Array.isArray(data.chat) ? data.chat.length : 0,
                 bytes: safeSize(path.join(dir, name)),
+                baibaoku: data.baibaoku || null,
             });
         } catch { /* 坏文件跳过 */ }
     }
