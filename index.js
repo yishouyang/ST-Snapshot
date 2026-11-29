@@ -16,7 +16,7 @@ const PUBLIC_DIR = path.join(SERVER_DIR, 'public');
 const UI_TARGET = path.join(PUBLIC_DIR, 'scripts', 'extensions', 'third-party', 'st-snapshot-ui');
 
 const PLUGIN_ID = 'st-snapshot';
-const VERSION = '1.4.0';
+const VERSION = '1.4.1';
 const IMPORT_LIMIT_BYTES = 2 * 1024 * 1024 * 1024;
 const TICK_MS = 30_000;
 const SNAP_PREFIX = 'snap-';
@@ -309,8 +309,16 @@ async function serializeDatabase(file, dst) {
         let db = null;
         try {
             db = new Ctor(file, { readOnly: true });
-            const data = db.serialize();
-            await fsp.writeFile(dst, Buffer.from(data));
+            if (typeof db.serialize === 'function') {
+                const data = db.serialize();
+                await fsp.writeFile(dst, Buffer.from(data));
+                return true;
+            }
+            // 老版 node:sqlite 没有 serialize()：改用 VACUUM INTO 生成一致副本
+            db.close();
+            db = new Ctor(file);
+            const esc = dst.replace(/'/g, "''");
+            db.exec(`VACUUM INTO '${esc}'`);
             return true;
         } catch (error) {
             lastError = error;
@@ -877,8 +885,25 @@ function guardPayload(req) {
     };
 }
 
-async function guardListDir(dir, prefix) {
+function listSqliteNames(dir) {
+    const out = [];
     let names = [];
+    try {
+        names = fs.readdirSync(dir);
+    } catch {
+        return out;
+    }
+    for (const name of names) {
+        const p = path.join(dir, name);
+        try {
+            if (fs.statSync(p).isDirectory()) out.push(...listSqliteNames(p));
+            else if (name.endsWith('.sqlite')) out.push(name);
+        } catch { /* ignore */ }
+    }
+    return out;
+}
+
+async function guardListDir(dir, prefix) {    let names = [];
     try {
         names = await fsp.readdir(dir);
     } catch {
@@ -984,22 +1009,62 @@ function registerGuardApi(router) {
         if (kind === 'pending') file = path.join(dir, 'pending.json');
         else if (guardIdValid(kind, String(id || ''))) file = path.join(dir, kind === 'history' ? 'history' : 'snapshots', `${id}.json`);
         else throw new Error('备份 ID 不合法');
-        ok(res, await guardReadJson(file));
+        ok(res, { ...(await guardReadJson(file)), id: kind === 'pending' ? 'pending' : id, kind });
     }));
 
     router.post('/v1/guard/snapshot', wrap(async (req, res) => {
         const { root } = handleUser(req);
         const payload = guardPayload(req);
         const name = String(req.body?.name || '未命名快照').slice(0, 80);
+        const withBaibaoku = req.body?.withBaibaoku === true;
         const dir = guardChatDir(root, payload.chatKey);
         const id = `s-${stamp()}-${randomSuffix()}`;
         await guardWriteJson(path.join(dir, 'meta.json'), {
             chatKey: payload.chatKey, label: payload.label, updatedAt: new Date().toISOString(),
         });
+
+        // 柏宝库：SQLite 热备份，和聊天快照放在一起，恢复剧情节点时记忆/表格一并回滚
+        let baibaoku = null;
+        const src = path.join(root, 'baibaoku');
+        if (withBaibaoku && isDir(src)) {
+            const dst = path.join(dir, 'snapshots', `${id}.baibaoku`);
+            try {
+                await stageBaibaoku(src, dst);
+                baibaoku = { count: listSqliteNames(dst).length, bytes: dirSize(dst) };
+            } catch (error) {
+                await fsp.rm(dst, { recursive: true, force: true }).catch(() => {});
+                console.warn('[Snapshot] 柏宝库快照失败:', error?.message || error);
+            }
+        }
+
         await guardWriteJson(path.join(dir, 'snapshots', `${id}.json`), {
-            ...payload, name, capturedAt: new Date().toISOString(),
+            ...payload, name, capturedAt: new Date().toISOString(), baibaoku,
         });
-        ok(res, { id, name });
+        ok(res, { id, name, baibaoku });
+    }));
+
+    // 把某份剧情快照里的柏宝库数据库回滚回去（先整目录备份，供回退）
+    router.post('/v1/guard/restore-baibaoku', wrap(async (req, res) => {
+        const { root } = handleUser(req);
+        const { chatKey, id } = req.body || {};
+        if (!guardIdValid('snapshot', String(id || ''))) throw new Error('快照 ID 不合法');
+        const dir = guardChatDir(root, chatKey);
+        const src = path.join(dir, 'snapshots', `${id}.baibaoku`);
+        if (!isDir(src)) throw new Error('这份快照没有包含柏宝库');
+
+        const target = path.join(root, 'baibaoku');
+        const old = path.join(root, `.restore-old-${stamp()}-${randomSuffix()}`);
+        if (isDir(target)) await fsp.rename(target, old);
+        try {
+            await fsp.cp(src, target, { recursive: true });
+            const pending = path.join(root, '.restore-old-pending.json');
+            await guardWriteJson(pending, { old, at: new Date().toISOString(), id });
+        } catch (error) {
+            await fsp.rm(target, { recursive: true, force: true }).catch(() => {});
+            if (isDir(old)) await fsp.rename(old, target).catch(() => {});
+            throw error;
+        }
+        ok(res, { restored: listSqliteNames(target).length, backup: old, restartRequired: true });
     }));
 
     router.post('/v1/guard/delete', wrap(async (req, res) => {
@@ -1008,6 +1073,9 @@ function registerGuardApi(router) {
         if (!guardIdValid(kind, String(id || ''))) throw new Error('备份 ID 不合法');
         const dir = guardChatDir(root, chatKey);
         await fsp.rm(path.join(dir, kind === 'history' ? 'history' : 'snapshots', `${id}.json`), { force: true });
+        if (kind === 'snapshot') {
+            await fsp.rm(path.join(dir, 'snapshots', `${id}.baibaoku`), { recursive: true, force: true }).catch(() => {});
+        }
         ok(res, { id });
     }));
 

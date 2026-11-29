@@ -253,38 +253,65 @@ async function nativeSave(id, chat, metadata) {
     }
 }
 
-// ---------- 差异预览弹窗 ----------
+// ---------- 差异预览弹窗（优先用酒馆原生弹窗，手机可点） ----------
 
-function showDiffDialog({ title, lines, confirmText, onConfirm }) {
-    const overlay = document.createElement('div');
-    overlay.className = 'stsnap-guard-overlay';
-    overlay.innerHTML = `
-        <div class="stsnap-guard-dialog" role="dialog" aria-label="${escapeHtml(title)}">
-            <div class="stsnap-guard-dialog-head"><b>${escapeHtml(title)}</b>
-                <button type="button" class="stsnap-guard-x" aria-label="关闭">×</button></div>
-            <div class="stsnap-guard-dialog-body">${lines}</div>
-            <div class="stsnap-guard-dialog-foot">
-                <button type="button" class="menu_button stsnap-guard-cancel">取消</button>
-                <button type="button" class="menu_button stsnap-guard-confirm">${escapeHtml(confirmText)}</button>
-            </div>
-        </div>`;
-    document.body.append(overlay);
-    const close = () => overlay.remove();
-    overlay.querySelector('.stsnap-guard-x').addEventListener('click', close);
-    overlay.querySelector('.stsnap-guard-cancel').addEventListener('click', close);
-    overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
-    overlay.querySelector('.stsnap-guard-confirm').addEventListener('click', async () => {
-        const btn = overlay.querySelector('.stsnap-guard-confirm');
-        btn.disabled = true;
-        btn.textContent = '执行中…';
-        try {
-            await onConfirm();
-            close();
-        } catch (error) {
-            toast(`操作失败：${error.message}`, 'error');
-            btn.disabled = false;
-            btn.textContent = confirmText;
-        }
+let popupApi = null;
+async function loadPopupApi() {
+    if (popupApi !== null) return popupApi || null;
+    try {
+        const mod = await import('../../../../popup.js');
+        popupApi = mod?.callGenericPopup && mod?.POPUP_TYPE ? { call: mod.callGenericPopup, type: mod.POPUP_TYPE } : false;
+    } catch {
+        popupApi = false;
+    }
+    return popupApi || null;
+}
+
+function buildDialogBody(title, html) {
+    const wrap = document.createElement('div');
+    wrap.className = 'stsnap-guard-popup';
+    wrap.innerHTML = `<h3 class="stsnap-guard-popup-title">${escapeHtml(title)}</h3>${html}`;
+    return wrap;
+}
+
+async function confirmBox({ title, html, okText, body }) {
+    const node = body || buildDialogBody(title, html);
+    const api = await loadPopupApi();
+    if (api) {
+        const result = await api.call(node, api.type.TEXT, '', {
+            okButton: okText,
+            cancelButton: '取消',
+            wide: true,
+            allowVerticalScrolling: true,
+        });
+        return { ok: result === 1, body: node };
+    }
+    return legacyConfirm(node, okText);
+}
+
+// 老版本酒馆没有 popup.js：退回自带浮层，但按钮横排、宽度不超过屏幕
+function legacyConfirm(node, okText) {
+    return new Promise((resolve) => {
+        const overlay = document.createElement('div');
+        overlay.className = 'stsnap-guard-overlay';
+        const box = document.createElement('div');
+        box.className = 'stsnap-guard-dialog';
+        box.append(node);
+        const foot = document.createElement('div');
+        foot.className = 'stsnap-guard-dialog-foot';
+        foot.innerHTML = '<button type="button" class="menu_button stsnap-guard-cancel">取消</button>';
+        const ok = document.createElement('button');
+        ok.type = 'button';
+        ok.className = 'menu_button stsnap-guard-confirm';
+        ok.textContent = okText;
+        foot.append(ok);
+        box.append(foot);
+        overlay.append(box);
+        document.body.append(overlay);
+        const done = (value) => { overlay.remove(); resolve({ ok: value, body: node }); };
+        ok.addEventListener('click', () => done(true));
+        foot.querySelector('.stsnap-guard-cancel').addEventListener('click', () => done(false));
+        overlay.addEventListener('click', (e) => { if (e.target === overlay) done(false); });
     });
 }
 
@@ -326,16 +353,19 @@ async function recoverMissing() {
             diffLineHtml(backend.length + i, '补回', m, null)),
         result.missing > 30 ? `<p>…共 ${result.missing} 层</p>` : '',
     ].join('');
-    showDiffDialog({
+    const picked = await confirmBox({
         title: '补回未保存楼层',
-        lines,
-        confirmText: `补回 ${result.missing} 层`,
-        onConfirm: async () => {
-            await nativeSave(id, merged, ctx.chatMetadata);
-            toast('已补回，正在核对…', 'success');
-            await afterRestore();
-        },
+        html: lines,
+        okText: `补回 ${result.missing} 层`,
     });
+    if (!picked.ok) return;
+    try {
+        await nativeSave(id, merged, ctx.chatMetadata);
+        toast('已补回，正在核对…', 'success');
+        await afterRestore();
+    } catch (error) {
+        toast(`补回失败：${error.message}`, 'error');
+    }
 }
 
 async function recoverEdited() {
@@ -354,20 +384,23 @@ async function recoverEdited() {
             </label>`),
         result.diffs.length > 50 ? `<p>…共 ${result.diffs.length} 层，仅显示前 50</p>` : '',
     ].join('');
-    showDiffDialog({
+    const box = await confirmBox({
         title: '还原楼层内容',
-        lines,
-        confirmText: '还原所选楼层',
-        onConfirm: async () => {
-            const picked = [...document.querySelectorAll('.stsnap-guard-diff-pick input:checked')].map((el) => Number(el.dataset.idx));
-            if (!picked.length) throw new Error('没有勾选任何楼层');
-            const merged = cloneJson(result.backend);
-            for (const i of picked) merged[i] = cloneJson(ctx.chat[i]);
-            await nativeSave(id, merged, ctx.chatMetadata);
-            toast(`已还原 ${picked.length} 层`, 'success');
-            await afterRestore();
-        },
+        html: lines,
+        okText: '还原所选楼层',
     });
+    if (!box.ok) return;
+    try {
+        const picked = [...box.body.querySelectorAll('.stsnap-guard-diff-pick input:checked')].map((el) => Number(el.dataset.idx));
+        if (!picked.length) throw new Error('没有勾选任何楼层');
+        const merged = cloneJson(result.backend);
+        for (const i of picked) merged[i] = cloneJson(ctx.chat[i]);
+        await nativeSave(id, merged, ctx.chatMetadata);
+        toast(`已还原 ${picked.length} 层`, 'success');
+        await afterRestore();
+    } catch (error) {
+        toast(`还原失败：${error.message}`, 'error');
+    }
 }
 
 async function restorePayload(payload, sourceLabel) {
@@ -384,17 +417,37 @@ async function restorePayload(payload, sourceLabel) {
         `<p>备份 ${chat.length} 层 / 当前页面 ${current.length} 层；内容不同 ${cmp.diffs.length} 层。恢复会用备份<b>整体覆盖</b>当前聊天文件。</p>`,
         ...cmp.diffs.slice(0, 20).map((i) => diffLineHtml(i, '差异', chat[i], current[i])),
         cmp.diffs.length > 20 ? `<p>…共 ${cmp.diffs.length} 层差异</p>` : '',
+        payload.baibaoku ? `<p>这份快照还带了柏宝库数据（${payload.baibaoku.count} 个库）。确认后会先问你要不要一起回滚。</p>` : '',
     ].join('');
-    showDiffDialog({
+    const box = await confirmBox({
         title: '恢复聊天备份',
-        lines,
-        confirmText: '覆盖恢复',
-        onConfirm: async () => {
-            await nativeSave(id, cloneJson(chat), payload.metadata);
-            toast('已恢复', 'success');
-            await afterRestore();
-        },
+        html: lines,
+        okText: '覆盖恢复',
     });
+    if (!box.ok) return;
+    try {
+        await nativeSave(id, cloneJson(chat), payload.metadata);
+        toast('已恢复聊天内容', 'success');
+        await afterRestore();
+    } catch (error) {
+        toast(`恢复失败：${error.message}`, 'error');
+        return;
+    }
+    if (payload.baibaoku) {
+        const again = await confirmBox({
+            title: '连柏宝库一起回滚？',
+            html: `<p>这份快照包含 ${payload.baibaoku.count} 个柏宝库数据库。回滚会把当前柏宝库整目录先备份、再替换成快照里的版本。</p>
+                   <p><b>替换后必须重启酒馆</b>，否则旧的数据库文件句柄仍在写入，可能把旧数据写回去。</p>`,
+            okText: '回滚柏宝库',
+        });
+        if (!again.ok) return;
+        try {
+            const data = await post('/guard/restore-baibaoku', { chatKey: id.chatKey, id: payload.id });
+            toast(`柏宝库已回滚 ${data.restored} 个库，旧库备份在 ${data.backup}；请重启酒馆`, 'success');
+        } catch (error) {
+            toast(`柏宝库回滚失败：${error.message}`, 'error');
+        }
+    }
 }
 
 // ---------- 手动快照 / 历史 ----------
@@ -404,15 +457,24 @@ async function createChatSnapshot() {
     if (!id || !ctx.chat?.length) return toast('当前没有打开的聊天', 'warning');
     const name = prompt('给这份聊天快照起个名字（比如剧情节点）：', `${id.label} ${fmtClock(new Date().toISOString())}`);
     if (name === null) return;
+    const withBbk = await confirmBox({
+        title: '要不要连柏宝库一起存？',
+        html: `<p>快照只存聊天楼层。如果你希望这个剧情节点的<b>表格、记忆、向量</b>也能一起回滚，就把柏宝库数据库一起打包。</p>
+               <p>体积会大一些，但只在手动快照时发生，自动守护不受影响。</p>`,
+        okText: '连柏宝库一起存',
+    }).catch(() => ({ ok: false }));
     try {
-        await post('/guard/snapshot', {
+        const data = await post('/guard/snapshot', {
             chatKey: id.chatKey,
             label: id.label,
             name: String(name).slice(0, 80) || '未命名快照',
             chat: cloneJson(ctx.chat),
             metadata: cloneJson(ctx.chatMetadata ?? {}),
+            withBaibaoku: withBbk.ok === true,
         });
-        toast('聊天快照已创建（不会被自动清理）', 'success');
+        toast(data.baibaoku?.count
+            ? `快照已创建，含柏宝库 ${data.baibaoku.count} 个库（恢复时请重启酒馆）`
+            : '聊天快照已创建（不会被自动清理）', 'success');
         await renderLists();
     } catch (error) {
         toast(`创建失败：${error.message}`, 'error');
@@ -433,7 +495,8 @@ async function renderLists() {
     }
     const rows = [];
     for (const s of data.snapshots || []) {
-        rows.push(`<tr><td>${escapeHtml(s.name)}</td><td>快照</td><td>${fmtClock(s.capturedAt)}</td>
+        const badge = s.baibaoku?.count ? ` <span class="stsnap-guard-badge">+柏宝库 ${s.baibaoku.count}</span>` : '';
+        rows.push(`<tr><td>${escapeHtml(s.name)}${badge}</td><td>快照</td><td>${fmtClock(s.capturedAt)}</td>
             <td class="stsnap-ops">
                 <button class="menu_button stsnap-op" data-gaction="restore" data-kind="snapshot" data-id="${s.id}">恢复</button>
                 <button class="menu_button stsnap-op" data-gaction="delete" data-kind="snapshot" data-id="${s.id}">删除</button>
@@ -534,7 +597,7 @@ const GUARD_TEMPLATE = `
             <button class="menu_button" id="stsnap-guard-edit" style="display:none">还原楼层内容</button>
             <button class="menu_button" id="stsnap-guard-snap">创建聊天快照</button>
         </div>
-        <div class="stsnap-guard-note">聊天一变就自动另存副本（浏览器 + 服务器各一份）；「检查」只核对不保存，「请求保存」会让酒馆把当前聊天写入文件后再核对。恢复只动当前聊天，先预览差异再确认。</div>
+        <div class="stsnap-guard-note"><b>只管聊天</b>：守护只处理当前聊天的楼层（含候选回复），不动角色卡、世界书、设置和出图。<br>其它数据（角色卡/世界书/设置/扩展/柏宝库）在下方「整包快照」里按分类勾选备份。<br>恢复前一律先列差异；手动快照可勾选「连柏宝库一起存」，然后一起回滚（回滚柏宝库后需重启酒馆）。</div>
         <div id="stsnap-guard-lists"></div>
     </div>
 </details>`;

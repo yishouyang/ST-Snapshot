@@ -366,24 +366,63 @@
 .stsnap-guard-overlay {
     position: fixed;
     inset: 0;
+    width: 100vw;
+    height: 100vh;
     z-index: 30000;
     background: rgba(0, 0, 0, 0.55);
     display: flex;
     align-items: center;
     justify-content: center;
     padding: 16px;
+    box-sizing: border-box;
 }
 
 .stsnap-guard-dialog {
-    width: min(640px, 94vw);
+    width: 640px;
+    max-width: 100%;
     max-height: 82vh;
     display: flex;
     flex-direction: column;
+    overflow: hidden;
+    box-sizing: border-box;
     background: var(--SmartThemeBlurTintColor, #1c1c22);
     color: var(--SmartThemeBodyColor, #ddd);
     border: 1px solid var(--SmartThemeBorderColor, #444);
     border-radius: 10px;
     box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+}
+
+/* 酒馆原生弹窗里的内容块：窄屏下不撑破宽度 */
+.stsnap-guard-popup {
+    font-size: 12px;
+    line-height: 1.55;
+    text-align: left;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.stsnap-guard-popup-title {
+    margin: 0 0 8px;
+    font-size: 14px;
+    line-height: 1.4;
+}
+
+.stsnap-guard-popup p {
+    margin: 0 0 8px;
+}
+
+.stsnap-guard-popup .stsnap-guard-diff-texts {
+    display: block;
+    min-width: 0;
+}
+
+.stsnap-guard-badge {
+    display: inline-block;
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 8px;
+    background: rgba(127, 127, 127, 0.22);
 }
 
 .stsnap-guard-dialog-head {
@@ -412,10 +451,17 @@
 
 .stsnap-guard-dialog-foot {
     display: flex;
+    flex-wrap: wrap;
     justify-content: flex-end;
     gap: 8px;
     padding: 10px 14px;
     border-top: 1px solid var(--SmartThemeBorderColor, #444);
+}
+
+.stsnap-guard-dialog-foot .menu_button {
+    flex: 0 0 auto;
+    white-space: nowrap;
+    min-width: 84px;
 }
 
 .stsnap-guard-diff {
@@ -442,5 +488,14 @@
 
 .stsnap-guard-diff-texts {
     flex: 1;
+    min-width: 0;
     opacity: 0.9;
+}
+
+@media (max-width: 640px) {
+    .stsnap-guard-overlay { padding: 10px; }
+    .stsnap-guard-dialog { max-height: 88vh; }
+    .stsnap-guard-dialog-foot { flex-direction: column-reverse; align-items: stretch; }
+    .stsnap-guard-dialog-foot .menu_button { width: 100%; }
+    .stsnap-guard-diff-pick { flex-wrap: wrap; }
 }
