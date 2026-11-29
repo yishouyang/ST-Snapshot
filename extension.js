@@ -1,4 +1,5 @@
 import { getRequestHeaders } from '../../../../script.js';
+import { initGuard } from './guard.js';
 
 const API = '/api/plugins/st-snapshot/v1';
 const PANEL_ID = 'stsnap-panel';
@@ -546,6 +547,11 @@ async function init() {
     if (!panel) {
         setTimeout(init, 1000);
         return;
+    }
+    try {
+        initGuard({ post, toast, panel });
+    } catch (error) {
+        console.warn('[Snapshot] 聊天守护初始化失败', error);
     }
     try {
         await refresh();

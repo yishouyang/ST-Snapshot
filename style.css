@@ -325,3 +325,122 @@
         padding: 2px 6px !important;
     }
 }
+
+/* ---------- 聊天守护（v1.4） ---------- */
+.stsnap-guard-inner {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 6px;
+}
+
+.stsnap-guard-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.stsnap-guard-status {
+    font-size: 12px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: rgba(127, 127, 127, 0.12);
+}
+
+.stsnap-guard-status.ok { color: #4caf7d; }
+.stsnap-guard-status.warn { color: #e6a23c; background: rgba(230, 162, 60, 0.12); }
+.stsnap-guard-status.err { color: #f56c6c; background: rgba(245, 108, 108, 0.12); }
+
+.stsnap-guard-note {
+    font-size: 11px;
+    opacity: 0.75;
+    line-height: 1.5;
+}
+
+.stsnap-guard-empty {
+    font-size: 12px;
+    opacity: 0.7;
+    padding: 6px 2px;
+}
+
+.stsnap-guard-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 30000;
+    background: rgba(0, 0, 0, 0.55);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+}
+
+.stsnap-guard-dialog {
+    width: min(640px, 94vw);
+    max-height: 82vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--SmartThemeBlurTintColor, #1c1c22);
+    color: var(--SmartThemeBodyColor, #ddd);
+    border: 1px solid var(--SmartThemeBorderColor, #444);
+    border-radius: 10px;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+}
+
+.stsnap-guard-dialog-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--SmartThemeBorderColor, #444);
+}
+
+.stsnap-guard-x {
+    background: none;
+    border: none;
+    color: inherit;
+    font-size: 20px;
+    cursor: pointer;
+    line-height: 1;
+}
+
+.stsnap-guard-dialog-body {
+    padding: 10px 14px;
+    overflow-y: auto;
+    font-size: 12px;
+    line-height: 1.55;
+}
+
+.stsnap-guard-dialog-foot {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 10px 14px;
+    border-top: 1px solid var(--SmartThemeBorderColor, #444);
+}
+
+.stsnap-guard-diff {
+    border: 1px solid var(--SmartThemeBorderColor, #444);
+    border-radius: 6px;
+    padding: 6px 8px;
+    margin: 6px 0;
+}
+
+.stsnap-guard-diff-idx {
+    font-weight: 600;
+    display: block;
+    margin-bottom: 2px;
+}
+
+.stsnap-guard-diff-pick {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+    padding: 6px 4px;
+    border-bottom: 1px dashed rgba(127, 127, 127, 0.3);
+    cursor: pointer;
+}
+
+.stsnap-guard-diff-texts {
+    flex: 1;
+    opacity: 0.9;
+}

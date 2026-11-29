@@ -1,9 +1,11 @@
 // 酒馆快照 / SillyTavern Snapshot
 // 服务端插件 + 前端面板（同一仓库双用途）。
 // v1.2：柏宝系列识别（书/箱/砚/绘/库）、恢复回滚、临时目录自清理、原生面板外观。
+// v1.4：聊天守护——未保存变更副本、滚动历史、手动聊天快照（参考箱装辣白菜）。
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -14,7 +16,7 @@ const PUBLIC_DIR = path.join(SERVER_DIR, 'public');
 const UI_TARGET = path.join(PUBLIC_DIR, 'scripts', 'extensions', 'third-party', 'st-snapshot-ui');
 
 const PLUGIN_ID = 'st-snapshot';
-const VERSION = '1.3.1';
+const VERSION = '1.4.0';
 const IMPORT_LIMIT_BYTES = 2 * 1024 * 1024 * 1024;
 const TICK_MS = 30_000;
 const SNAP_PREFIX = 'snap-';
@@ -240,6 +242,7 @@ function collectEntries(userRoot, cfg) {
     }
     for (const name of names) {
         if (name === 'snapshots') continue;
+        if (name === 'chat-guard') continue; // 守护副本高频变化，不进整包快照，避免每小时重复打包
         if (name.startsWith('.')) continue;
         const category = classify(name);
         if (!cfg.categories[category]) continue;
@@ -815,6 +818,219 @@ function databaseInfo(userRoot) {
     };
 }
 
+// ---------- 聊天守护（v1.4） ----------
+// 目录：data/<账号>/chat-guard/<chatKey 的 sha1>/
+//   meta.json      聊天标识
+//   pending.json   最新守护副本
+//   history/*.json 滚动历史（保留 GUARD_HISTORY_KEEP 份）
+//   snapshots/*.json 手动聊天快照（永不自动清理）
+
+const GUARD_HISTORY_KEEP = 10;
+const GUARD_CHAT_KEEP = 300;
+const GUARD_PAYLOAD_LIMIT = 32 * 1024 * 1024;
+
+function guardRoot(userRoot) {
+    return path.join(userRoot, 'chat-guard');
+}
+
+function guardKeyHash(chatKey) {
+    const key = String(chatKey || '');
+    if (!key || key.length > 500) throw new Error('聊天标识不合法');
+    return crypto.createHash('sha1').update(key).digest('hex').slice(0, 20);
+}
+
+function guardChatDir(userRoot, chatKey) {
+    return path.join(guardRoot(userRoot), guardKeyHash(chatKey));
+}
+
+function guardIdValid(kind, id) {
+    if (kind === 'history') return /^h-\d{8}-\d{6}-[a-z0-9]{2,8}$/.test(id);
+    if (kind === 'snapshot') return /^s-\d{8}-\d{6}-[a-z0-9]{2,8}$/.test(id);
+    return false;
+}
+
+async function guardWriteJson(file, data) {
+    await fsp.mkdir(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp-${randomSuffix()}`;
+    await fsp.writeFile(tmp, JSON.stringify(data), 'utf8');
+    await fsp.rename(tmp, file);
+}
+
+async function guardReadJson(file) {
+    return JSON.parse(await fsp.readFile(file, 'utf8'));
+}
+
+function guardPayload(req) {
+    const { chatKey, label, chat, metadata } = req.body || {};
+    if (!Array.isArray(chat) || !chat.length) throw new Error('聊天内容为空');
+    const raw = JSON.stringify(chat);
+    if (raw.length > GUARD_PAYLOAD_LIMIT) {
+        const error = new Error('聊天超过 32MB 守护上限');
+        error.status = 413;
+        throw error;
+    }
+    return {
+        chatKey: String(chatKey),
+        label: String(label || '').slice(0, 200),
+        chat,
+        metadata: metadata && typeof metadata === 'object' ? metadata : {},
+    };
+}
+
+async function guardListDir(dir, prefix) {
+    let names = [];
+    try {
+        names = await fsp.readdir(dir);
+    } catch {
+        return [];
+    }
+    const out = [];
+    for (const name of names) {
+        if (!name.startsWith(prefix) || !name.endsWith('.json')) continue;
+        try {
+            const data = await guardReadJson(path.join(dir, name));
+            out.push({
+                id: name.replace(/\.json$/, ''),
+                name: data.name || '',
+                capturedAt: data.capturedAt || null,
+                floors: Array.isArray(data.chat) ? data.chat.length : 0,
+                bytes: safeSize(path.join(dir, name)),
+            });
+        } catch { /* 坏文件跳过 */ }
+    }
+    out.sort((a, b) => String(b.capturedAt).localeCompare(String(a.capturedAt)));
+    return out;
+}
+
+async function guardTrimHistory(dir) {
+    const list = await guardListDir(dir, 'h-');
+    for (const item of list.slice(GUARD_HISTORY_KEEP)) {
+        await fsp.rm(path.join(dir, `${item.id}.json`), { force: true }).catch(() => {});
+    }
+}
+
+// 聊天目录太多时淘汰最旧的（有手动快照的目录永不淘汰）
+async function guardTrimChats(userRoot) {
+    const base = guardRoot(userRoot);
+    let names = [];
+    try {
+        names = await fsp.readdir(base);
+    } catch {
+        return;
+    }
+    if (names.length <= GUARD_CHAT_KEEP) return;
+    const entries = [];
+    for (const name of names) {
+        const dir = path.join(base, name);
+        try {
+            const meta = await guardReadJson(path.join(dir, 'meta.json'));
+            const snaps = await fsp.readdir(path.join(dir, 'snapshots')).catch(() => []);
+            if (snaps.some((n) => n.endsWith('.json'))) continue;
+            entries.push({ dir, updatedAt: meta.updatedAt || '' });
+        } catch { /* ignore */ }
+    }
+    entries.sort((a, b) => String(a.updatedAt).localeCompare(String(b.updatedAt)));
+    for (const item of entries.slice(0, Math.max(0, names.length - GUARD_CHAT_KEEP))) {
+        await fsp.rm(item.dir, { recursive: true, force: true }).catch(() => {});
+    }
+}
+
+async function guardSave(userRoot, payload) {
+    const dir = guardChatDir(userRoot, payload.chatKey);
+    const hash = crypto.createHash('sha1').update(JSON.stringify(payload.chat)).digest('hex');
+    let prev = null;
+    try {
+        prev = await guardReadJson(path.join(dir, 'pending.json'));
+    } catch { /* 首次 */ }
+    const now = new Date().toISOString();
+    await guardWriteJson(path.join(dir, 'meta.json'), {
+        chatKey: payload.chatKey, label: payload.label, updatedAt: now,
+    });
+    if (prev?.hash === hash) return { changed: false, capturedAt: prev.capturedAt };
+    const record = { ...payload, hash, capturedAt: now, floors: payload.chat.length };
+    await guardWriteJson(path.join(dir, 'pending.json'), record);
+    await guardWriteJson(path.join(dir, 'history', `h-${stamp()}-${randomSuffix()}.json`), record);
+    await guardTrimHistory(path.join(dir, 'history'));
+    await guardTrimChats(userRoot);
+    return { changed: true, capturedAt: now };
+}
+
+function registerGuardApi(router) {
+    router.post('/v1/guard/save', wrap(async (req, res) => {
+        const { root } = handleUser(req);
+        ok(res, await guardSave(root, guardPayload(req)));
+    }));
+
+    router.post('/v1/guard/status', wrap(async (req, res) => {
+        const { root } = handleUser(req);
+        const dir = guardChatDir(root, req.body?.chatKey);
+        let pending = null;
+        try {
+            const p = await guardReadJson(path.join(dir, 'pending.json'));
+            pending = { capturedAt: p.capturedAt, floors: p.chat?.length || 0 };
+        } catch { /* 无副本 */ }
+        ok(res, {
+            pending,
+            history: await guardListDir(path.join(dir, 'history'), 'h-'),
+            snapshots: await guardListDir(path.join(dir, 'snapshots'), 's-'),
+        });
+    }));
+
+    router.post('/v1/guard/get', wrap(async (req, res) => {
+        const { root } = handleUser(req);
+        const { chatKey, kind, id } = req.body || {};
+        const dir = guardChatDir(root, chatKey);
+        let file;
+        if (kind === 'pending') file = path.join(dir, 'pending.json');
+        else if (guardIdValid(kind, String(id || ''))) file = path.join(dir, kind === 'history' ? 'history' : 'snapshots', `${id}.json`);
+        else throw new Error('备份 ID 不合法');
+        ok(res, await guardReadJson(file));
+    }));
+
+    router.post('/v1/guard/snapshot', wrap(async (req, res) => {
+        const { root } = handleUser(req);
+        const payload = guardPayload(req);
+        const name = String(req.body?.name || '未命名快照').slice(0, 80);
+        const dir = guardChatDir(root, payload.chatKey);
+        const id = `s-${stamp()}-${randomSuffix()}`;
+        await guardWriteJson(path.join(dir, 'meta.json'), {
+            chatKey: payload.chatKey, label: payload.label, updatedAt: new Date().toISOString(),
+        });
+        await guardWriteJson(path.join(dir, 'snapshots', `${id}.json`), {
+            ...payload, name, capturedAt: new Date().toISOString(),
+        });
+        ok(res, { id, name });
+    }));
+
+    router.post('/v1/guard/delete', wrap(async (req, res) => {
+        const { root } = handleUser(req);
+        const { chatKey, kind, id } = req.body || {};
+        if (!guardIdValid(kind, String(id || ''))) throw new Error('备份 ID 不合法');
+        const dir = guardChatDir(root, chatKey);
+        await fsp.rm(path.join(dir, kind === 'history' ? 'history' : 'snapshots', `${id}.json`), { force: true });
+        ok(res, { id });
+    }));
+
+    router.post('/v1/guard/catalog', wrap(async (req, res) => {
+        const { root } = handleUser(req);
+        const base = guardRoot(root);
+        let names = [];
+        try {
+            names = await fsp.readdir(base);
+        } catch { /* 还没有守护数据 */ }
+        const chats = [];
+        for (const name of names) {
+            try {
+                const meta = await guardReadJson(path.join(base, name, 'meta.json'));
+                const snaps = await guardListDir(path.join(base, name, 'snapshots'), 's-');
+                chats.push({ chatKey: meta.chatKey, label: meta.label, updatedAt: meta.updatedAt, snapshots: snaps.length });
+            } catch { /* ignore */ }
+        }
+        chats.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+        ok(res, { chats });
+    }));
+}
+
 function registerApi(router) {
     router.get('/v1/status', wrap(async (req, res) => {
         const { root, handle } = handleUser(req);
@@ -1001,6 +1217,7 @@ async function deployUiIfNeeded() {
     const sources = [
         [path.join(__dirname, 'manifest.json'), path.join(UI_TARGET, 'manifest.json')],
         [path.join(__dirname, 'extension.js'), path.join(UI_TARGET, 'extension.js')],
+        [path.join(__dirname, 'guard.js'), path.join(UI_TARGET, 'guard.js')],
         [path.join(__dirname, 'style.css'), path.join(UI_TARGET, 'style.css')],
     ];
     if (!fs.existsSync(sources[1][0])) return;
@@ -1069,6 +1286,7 @@ async function tick() {
 
 export async function init(router) {
     registerApi(router);
+    registerGuardApi(router);
     await deployUiIfNeeded();
     if (!timer) {
         timer = setInterval(() => { tick().catch(() => {}); }, TICK_MS);

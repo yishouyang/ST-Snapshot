@@ -1,8 +1,8 @@
 {
-  "name": "st-snapshot",
-  "version": "1.3.1",
-  "private": true,
-  "type": "module",
-  "main": "index.js",
-  "description": "Per-user local snapshot plugin for SillyTavern, with SQLite-safe backups and a collapsible UI panel"
+    "name": "st-snapshot",
+    "version": "1.4.0",
+    "private": true,
+    "type": "module",
+    "main": "index.js",
+    "description": "Per-user local snapshot plugin for SillyTavern, with SQLite-safe backups and a collapsible UI panel"
 }
