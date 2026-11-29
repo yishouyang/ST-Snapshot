@@ -499,3 +499,141 @@
     .stsnap-guard-dialog-foot .menu_button { width: 100%; }
     .stsnap-guard-diff-pick { flex-wrap: wrap; }
 }
+
+/* ===== 聊天守护悬浮面板（v1.5） ===== */
+.stsnap-g-float {
+    --g-bg: var(--SmartThemeBlurTintColor, #1c1c22);
+    --g-fg: var(--SmartThemeBodyColor, #ddd);
+    --g-border: var(--SmartThemeBorderColor, #444);
+    --g-card: rgba(255, 255, 255, 0.04);
+    --g-muted: #999;
+    --g-accent: #7c5cff;
+    position: fixed;
+    right: 18px;
+    bottom: 70px;
+    z-index: 31000;
+    width: 420px;
+    max-width: calc(100vw - 24px);
+    max-height: 78vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--g-bg);
+    color: var(--g-fg);
+    border: 1px solid var(--g-border);
+    border-radius: 14px;
+    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
+    overflow: hidden;
+    opacity: 0;
+    transform: translateY(12px) scale(0.98);
+    pointer-events: none;
+    transition: opacity 0.18s ease, transform 0.18s ease;
+    font-size: 13px;
+}
+
+.stsnap-g-float.open {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    pointer-events: auto;
+}
+
+.stsnap-g-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--g-border);
+    background: linear-gradient(135deg, color-mix(in srgb, var(--g-accent) 22%, transparent), transparent 70%);
+    cursor: grab;
+    user-select: none;
+}
+
+.stsnap-g-title {
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.stsnap-g-title i { color: var(--g-accent); }
+
+.stsnap-g-head-actions { display: flex; align-items: center; gap: 6px; }
+
+.stsnap-g-theme {
+    background: var(--g-card);
+    color: var(--g-fg);
+    border: 1px solid var(--g-border);
+    border-radius: 8px;
+    padding: 3px 6px;
+    font-size: 12px;
+}
+
+.stsnap-g-accent {
+    width: 26px; height: 26px;
+    border: 1px solid var(--g-border);
+    border-radius: 8px;
+    padding: 0; background: none; cursor: pointer;
+}
+
+.stsnap-g-x {
+    background: none; border: none; color: var(--g-fg);
+    font-size: 20px; line-height: 1; cursor: pointer; padding: 2px 6px;
+}
+
+.stsnap-g-body { padding: 12px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+
+.stsnap-g-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.stsnap-g-actions .menu_button { flex: 1 1 45%; white-space: nowrap; }
+
+.stsnap-g-sec {
+    border: 1px solid var(--g-border);
+    border-radius: 10px;
+    background: var(--g-card);
+    padding: 6px 10px;
+}
+
+.stsnap-g-sec > summary {
+    cursor: pointer;
+    font-weight: 600;
+    padding: 4px 0;
+    color: var(--g-fg);
+}
+
+.stsnap-g-sec[open] > summary { margin-bottom: 6px; border-bottom: 1px dashed var(--g-border); }
+
+.stsnap-g-field { display: flex; align-items: center; justify-content: space-between; padding: 4px 0; }
+
+.stsnap-g-bb-row { display: flex; justify-content: space-between; padding: 3px 0; }
+.stsnap-g-bb-row b { color: var(--g-accent); }
+.stsnap-g-bb-actions { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+.stsnap-g-bb-actions .menu_button { flex: 1 1 45%; }
+
+.stsnap-g-cat-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px dashed var(--g-border); }
+.stsnap-g-cat-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stsnap-g-cat-time { color: var(--g-muted); font-size: 11px; }
+
+.stsnap-g-log-row { font-size: 12px; padding: 2px 0; color: var(--g-muted); }
+.stsnap-g-log-row span { color: var(--g-accent); margin-right: 6px; }
+.stsnap-g-log-row.err { color: #f56c6c; }
+.stsnap-g-log-row.warn { color: #e6a23c; }
+
+.stsnap-guard-status.pending { color: #8ab4f8; background: rgba(138, 180, 248, 0.12); }
+
+.stsnap-g-float .stsnap-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.stsnap-g-float .stsnap-table th, .stsnap-g-float .stsnap-table td { padding: 4px 6px; border-bottom: 1px solid var(--g-border); text-align: left; }
+.stsnap-g-float .stsnap-ops { display: flex; gap: 4px; }
+.stsnap-g-float .stsnap-op { padding: 2px 8px; font-size: 11px; }
+
+@media (max-width: 768px) {
+    .stsnap-g-float {
+        right: 0; left: 0; bottom: 0;
+        width: 100%; max-width: 100%;
+        max-height: 82vh;
+        border-radius: 16px 16px 0 0;
+        transform: translateY(100%);
+    }
+    .stsnap-g-float.open { transform: translateY(0); }
+    .stsnap-g-head { cursor: default; }
+    .stsnap-g-actions .menu_button { flex: 1 1 100%; }
+    .stsnap-g-bb-actions .menu_button { flex: 1 1 100%; }
+}

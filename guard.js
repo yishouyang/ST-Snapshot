@@ -1,44 +1,49 @@
-// 聊天守护 / Chat Guard —— v1.4 新增
-// 参考「箱装辣白菜」(github.com/Yuyayun/boxed-lllllabc) 的思路：
-// 1) 监听聊天事件，把「界面上已有、但可能没写进聊天文件」的内容另存一份（浏览器 IndexedDB + 服务器守护目录）；
-// 2) 用酒馆原生 /api/chats/get 读回聊天文件，与页面内容逐楼核对，显示保存状态；
-// 3) 恢复走「合并」而不是整包替换：只补缺失楼层 / 只还原某一层，先预览差异再确认。
-// 手动聊天快照存服务器 chat-guard/<hash>/snapshots/，不参与自动清理。
+// 聊天守护 / Chat Guard —— v1.5
+// 参考「箱装辣白菜」(github.com/Yuyayun/boxed-lllllabc) 的思路，并规避其已知问题：
+// 1) 监听聊天事件，把「界面上已有、但可能没写进聊天文件」的内容另存（浏览器 IndexedDB + 服务器守护目录）；
+// 2) 用酒馆原生 /api/chats/get 读回文件逐楼核对；核对带「保存确认中」宽限与生成期暂停，
+//    不再把防抖保存的 transient 状态误报成丢失，也不再在删楼后盲目建议刷新（那会复活已删楼层）；
+// 3) 恢复只在「公共前缀完全一致」时才允许尾部合并，杜绝删楼/改楼后合并产生重复楼层；
+// 4) 恢复写回保留当前 integrity slug，避免被酒馆完整性校验拒绝后触发整页重载。
+// UI：左下角魔法棒菜单入口 + 可拖拽悬浮面板（手机为底部抽屉），多主题，与柏宝系列联动。
 
-const GUARD_OPEN_KEY = 'stsnap:guard-open';
 const GUARD_ENABLED_KEY = 'stsnap:guard-enabled';
+const GUARD_THEME_KEY = 'stsnap:guard-theme';
+const GUARD_ACCENT_KEY = 'stsnap:guard-accent';
+const GUARD_POS_KEY = 'stsnap:guard-pos';
 const IDB_NAME = 'stsnap-guard';
 const IDB_STORE = 'pending';
 const CAPTURE_DEBOUNCE_MS = 800;
-const VERIFY_DELAY_MS = 2500;
+const VERIFY_GRACE_MS = 12000;   // 变更后最长等待酒馆落盘的时间
+const VERIFY_POLL_MS = 2000;
 const MAX_CHAT_BYTES = 32 * 1024 * 1024;
+const PANEL_ID = 'stsnap-guard-float';
 
 let ctx = null;
 let post = null;
 let toast = null;
-let root = null;
+let drawerRoot = null;
 let enabled = localStorage.getItem(GUARD_ENABLED_KEY) !== '0';
 let captureTimer = null;
-let verifyTimer = null;
 let currentKey = null;
-let lastCapture = null;      // {chatKey, chat, metadata, capturedAt}
-let lastVerify = null;       // 最近一次核对结果
+let lastCapture = null;
+let lastVerify = null;
 let verifying = false;
 let hooksReady = false;
+let serverGuardOk = true;
+let generationActive = false;
+let lastChangeAt = 0;
+let lastDelete = null;          // {at, expectedLen, preFingerprint}
+let verifyPollTimer = null;
+let panelEl = null;
+let logRing = [];
 
 // ---------- 工具 ----------
 
-function mesText(m) {
-    return String(m?.mes ?? m?.text ?? '');
-}
-
-function swipesOf(m) {
-    return Array.isArray(m?.swipes) ? m.swipes.map((s) => String(s ?? '')) : [];
-}
-
-function floorFingerprint(m) {
-    return JSON.stringify([mesText(m), swipesOf(m), Number(m?.swipe_id) || 0]);
-}
+function mesText(m) { return String(m?.mes ?? m?.text ?? ''); }
+function swipesOf(m) { return Array.isArray(m?.swipes) ? m.swipes.map((s) => String(s ?? '')) : []; }
+function floorFingerprint(m) { return JSON.stringify([mesText(m), swipesOf(m), Number(m?.swipe_id) || 0]); }
+function cloneJson(obj) { return JSON.parse(JSON.stringify(obj)); }
 
 function stripHeader(chat) {
     if (!Array.isArray(chat) || !chat.length) return [];
@@ -47,10 +52,6 @@ function stripHeader(chat) {
         return chat.slice(1);
     }
     return chat;
-}
-
-function cloneJson(obj) {
-    return JSON.parse(JSON.stringify(obj));
 }
 
 function shortText(text, n = 42) {
@@ -68,6 +69,13 @@ function fmtClock(iso) {
 
 function escapeHtml(s) {
     return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function log(msg, kind = 'info') {
+    logRing.push({ at: new Date().toISOString(), msg, kind });
+    if (logRing.length > 60) logRing.shift();
+    const box = panelEl?.querySelector('#stsnap-g-log');
+    if (box) renderLog(box);
 }
 
 // ---------- 当前聊天身份 ----------
@@ -98,23 +106,21 @@ function identity() {
     };
 }
 
-function chatHeader() {
+function chatHeader(metadata) {
     return {
-        chat_metadata: cloneJson(ctx?.chatMetadata ?? {}),
+        chat_metadata: cloneJson(metadata ?? ctx?.chatMetadata ?? {}),
         user_name: ctx?.name1 || 'unused',
         character_name: ctx?.name2 || 'unused',
     };
 }
 
-// ---------- IndexedDB（服务器不可达时的兜底副本） ----------
+// ---------- IndexedDB ----------
 
 function idbOpen() {
     return new Promise((resolve, reject) => {
         const req = indexedDB.open(IDB_NAME, 1);
         req.onupgradeneeded = () => {
-            if (!req.result.objectStoreNames.contains(IDB_STORE)) {
-                req.result.createObjectStore(IDB_STORE, { keyPath: 'key' });
-            }
+            if (!req.result.objectStoreNames.contains(IDB_STORE)) req.result.createObjectStore(IDB_STORE, { keyPath: 'key' });
         };
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
@@ -137,7 +143,7 @@ async function idbGet(key) {
         const tx = db.transaction(IDB_STORE, 'readonly');
         const req = tx.objectStore(IDB_STORE).get(key);
         req.onsuccess = () => { db.close(); resolve(req.result || null); };
-        req.onerror = () => { db.close(); reject(req.error); };
+        req.onerror = () => { db.close(); reject(tx.error); };
     });
 }
 
@@ -145,6 +151,7 @@ async function idbGet(key) {
 
 function scheduleCapture() {
     if (!enabled) return;
+    lastChangeAt = Date.now();
     if (captureTimer) clearTimeout(captureTimer);
     captureTimer = setTimeout(() => { captureTimer = null; capture().catch(() => {}); }, CAPTURE_DEBOUNCE_MS);
 }
@@ -155,34 +162,20 @@ async function capture() {
     const chat = cloneJson(ctx.chat);
     const metadata = cloneJson(ctx.chatMetadata ?? {});
     const record = { chatKey: id.chatKey, label: id.label, chat, metadata, capturedAt: new Date().toISOString() };
-    const bytes = JSON.stringify(chat).length;
-    if (bytes > MAX_CHAT_BYTES) return; // 超大聊天不守护，避免拖垮浏览器
+    if (JSON.stringify(chat).length > MAX_CHAT_BYTES) return;
     lastCapture = record;
     currentKey = id.chatKey;
-
-    // 浏览器副本先写：就算服务器保存失败，这份也在
-    try {
-        await idbPut({ key: id.chatKey, ...record });
-    } catch { /* IDB 不可用则只走服务器 */ }
-
-    // 服务器守护副本（与酒馆聊天文件分开存，酒馆保存失败不影响这里）
+    try { await idbPut({ key: id.chatKey, ...record }); } catch { /* 仅服务器 */ }
     try {
         await post('/guard/save', { chatKey: id.chatKey, label: id.label, chat, metadata });
-        setServerGuardOk(true);
+        serverGuardOk = true;
     } catch {
-        setServerGuardOk(false);
+        serverGuardOk = false;
     }
-
-    if (verifyTimer) clearTimeout(verifyTimer);
-    verifyTimer = setTimeout(() => { verifyTimer = null; verify().catch(() => {}); }, VERIFY_DELAY_MS);
+    startVerifyPoll();
 }
 
-let serverGuardOk = true;
-function setServerGuardOk(v) {
-    serverGuardOk = v;
-}
-
-// ---------- 核对 ----------
+// ---------- 核对（带宽限 / 生成期暂停 / 删楼感知） ----------
 
 async function readBackend(id) {
     const res = await fetch(id.endpoint, {
@@ -197,20 +190,47 @@ async function readBackend(id) {
     return stripHeader(data);
 }
 
+function prefixMatches(a, b, n) {
+    for (let i = 0; i < n; i++) {
+        if (floorFingerprint(a[i]) !== floorFingerprint(b[i])) return false;
+    }
+    return true;
+}
+
 function compareChats(browser, backend) {
-    const diffs = [];
     const common = Math.min(browser.length, backend.length);
+    const diffs = [];
     for (let i = 0; i < common; i++) {
-        if (floorFingerprint(browser[i]) !== floorFingerprint(backend[i])) {
-            diffs.push(i);
-        }
+        if (floorFingerprint(browser[i]) !== floorFingerprint(backend[i])) diffs.push(i);
     }
     const missing = browser.length > backend.length ? browser.length - backend.length : 0;
     const ahead = backend.length > browser.length ? backend.length - browser.length : 0;
+    const prefixOk = prefixMatches(browser, backend, common);
     let state = 'saved';
     if (missing || diffs.length) state = 'unsaved';
     else if (ahead) state = 'server-ahead';
-    return { state, missing, ahead, diffs, browserLen: browser.length, backendLen: backend.length };
+    return { state, missing, ahead, diffs, prefixOk, browserLen: browser.length, backendLen: backend.length };
+}
+
+function startVerifyPoll() {
+    if (verifyPollTimer) clearTimeout(verifyPollTimer);
+    const deadline = Date.now() + VERIFY_GRACE_MS;
+    const tick = async () => {
+        verifyPollTimer = null;
+        if (generationActive) { renderStatus({ state: 'generating' }); verifyPollTimer = setTimeout(tick, VERIFY_POLL_MS); return; }
+        const r = await verify();
+        if (!r) return;
+        const settled = r.state === 'saved' || r.state === 'error';
+        const withinGrace = Date.now() < deadline;
+        if (!settled && withinGrace) {
+            // 仍在等酒馆防抖落盘：显示「保存确认中」，不报丢失
+            renderStatus({ ...r, state: 'pending' });
+            verifyPollTimer = setTimeout(tick, VERIFY_POLL_MS);
+        } else if (!settled) {
+            renderStatus(r);
+        }
+    };
+    verifyPollTimer = setTimeout(tick, 1200);
 }
 
 async function verify() {
@@ -221,7 +241,12 @@ async function verify() {
     try {
         const backend = await readBackend(id);
         const browser = Array.isArray(ctx.chat) ? ctx.chat : [];
-        const result = { ...compareChats(browser, backend), chatKey: id.chatKey, checkedAt: new Date().toISOString(), backend };
+        let result = { ...compareChats(browser, backend), chatKey: id.chatKey, checkedAt: new Date().toISOString(), backend };
+        // 删楼感知：刚删过楼且文件仍多出楼层 → 是「删除尚未落盘」，不是数据 ahead，别建议刷新
+        if (result.state === 'server-ahead' && lastDelete && Date.now() - lastDelete.at < 60000
+            && result.backendLen >= lastDelete.expectedLen) {
+            result = { ...result, state: 'delete-pending', deletedFloors: result.ahead };
+        }
         lastVerify = result;
         renderStatus(result);
         return result;
@@ -234,12 +259,16 @@ async function verify() {
     }
 }
 
-// ---------- 原生保存（与酒馆自己的保存走同一端点） ----------
+// ---------- 原生保存（保留当前 integrity，避免被拒后整页重载） ----------
 
 async function nativeSave(id, chat, metadata) {
+    const currentIntegrity = ctx?.chatMetadata?.integrity;
+    const meta = { ...(metadata ?? ctx?.chatMetadata ?? {}) };
+    if (currentIntegrity) meta.integrity = currentIntegrity; // 关键：用当前会话的 slug
+    const header = { ...chatHeader(), chat_metadata: cloneJson(meta) };
     const body = id.isGroup
-        ? { id: id.body.id, chat: [chatHeader(), ...chat], force: false }
-        : { ...id.body, ch_name: ctx?.name2 || '', chat: [{ ...chatHeader(), chat_metadata: cloneJson(metadata ?? ctx?.chatMetadata ?? {}) }, ...chat], force: false };
+        ? { id: id.body.id, chat: [header, ...chat], force: false }
+        : { ...id.body, ch_name: ctx?.name2 || '', chat: [header, ...chat], force: false };
     const res = await fetch(id.endpoint.replace(/\/get$/, '/save'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...window.SillyTavern?.getContext?.()?.getRequestHeaders?.() },
@@ -253,7 +282,24 @@ async function nativeSave(id, chat, metadata) {
     }
 }
 
-// ---------- 差异预览弹窗（优先用酒馆原生弹窗，手机可点） ----------
+async function requestSave() {
+    const id = identity();
+    if (!id) return toast('当前没有打开的聊天', 'warning');
+    try {
+        if (typeof ctx.saveChatConditional === 'function') await ctx.saveChatConditional();
+        else await nativeSave(id, cloneJson(ctx.chat), ctx.chatMetadata);
+        log('已请求酒馆保存当前聊天');
+        const r = await verify();
+        if (r?.state === 'saved') toast('酒馆已保存，核对一致 ✓', 'success');
+        else toast('保存请求已发出，核对仍有差异，可稍后再检查或补回', 'warning');
+        startVerifyPoll();
+    } catch (error) {
+        toast(`保存失败：${error.message}`, 'error');
+        log(`保存失败：${error.message}`, 'err');
+    }
+}
+
+// ---------- 弹窗（原生优先，手机可点） ----------
 
 let popupApi = null;
 async function loadPopupApi() {
@@ -261,9 +307,7 @@ async function loadPopupApi() {
     try {
         const mod = await import('../../../popup.js');
         popupApi = mod?.callGenericPopup && mod?.POPUP_TYPE ? { call: mod.callGenericPopup, type: mod.POPUP_TYPE } : false;
-    } catch {
-        popupApi = false;
-    }
+    } catch { popupApi = false; }
     return popupApi || null;
 }
 
@@ -278,18 +322,12 @@ async function confirmBox({ title, html, okText, body }) {
     const node = body || buildDialogBody(title, html);
     const api = await loadPopupApi();
     if (api) {
-        const result = await api.call(node, api.type.TEXT, '', {
-            okButton: okText,
-            cancelButton: '取消',
-            wide: true,
-            allowVerticalScrolling: true,
-        });
+        const result = await api.call(node, api.type.TEXT, '', { okButton: okText, cancelButton: '取消', wide: true, allowVerticalScrolling: true });
         return { ok: result === 1, body: node };
     }
     return legacyConfirm(node, okText);
 }
 
-// 老版本酒馆没有 popup.js：退回自带浮层，但按钮横排、宽度不超过屏幕
 function legacyConfirm(node, okText) {
     return new Promise((resolve) => {
         const overlay = document.createElement('div');
@@ -301,35 +339,30 @@ function legacyConfirm(node, okText) {
         foot.className = 'stsnap-guard-dialog-foot';
         foot.innerHTML = '<button type="button" class="menu_button stsnap-guard-cancel">取消</button>';
         const ok = document.createElement('button');
-        ok.type = 'button';
-        ok.className = 'menu_button stsnap-guard-confirm';
-        ok.textContent = okText;
-        foot.append(ok);
-        box.append(foot);
-        overlay.append(box);
-        document.body.append(overlay);
-        const done = (value) => { overlay.remove(); resolve({ ok: value, body: node }); };
+        ok.type = 'button'; ok.className = 'menu_button stsnap-guard-confirm'; ok.textContent = okText;
+        foot.append(ok); box.append(foot); overlay.append(box); document.body.append(overlay);
+        const done = (v) => { overlay.remove(); resolve({ ok: v, body: node }); };
         ok.addEventListener('click', () => done(true));
         foot.querySelector('.stsnap-guard-cancel').addEventListener('click', () => done(false));
         overlay.addEventListener('click', (e) => { if (e.target === overlay) done(false); });
     });
 }
 
-function diffLineHtml(index, kind, browserMsg, backendMsg) {
-    const b = browserMsg ? shortText(mesText(browserMsg)) : '（无此楼）';
-    const s = backendMsg ? shortText(mesText(backendMsg)) : '（无此楼）';
-    return `<div class="stsnap-guard-diff"><span class="stsnap-guard-diff-idx">#${index} ${escapeHtml(kind)}</span>
-        <div>页面：${escapeHtml(b)}</div><div>文件：${escapeHtml(s)}</div></div>`;
+function diffLineHtml(idx, label, m, other) {
+    return `<div class="stsnap-guard-diff"><span class="stsnap-guard-diff-idx">#${idx} ${escapeHtml(label)}</span>
+        <span class="stsnap-guard-diff-texts">${escapeHtml(shortText(mesText(m)))}${other ? `<br>对照：${escapeHtml(shortText(mesText(other)))}` : ''}</span></div>`;
 }
+
+// ---------- 恢复动作 ----------
 
 async function afterRestore() {
-    await verify();
-    if (confirm('恢复完成。需要刷新页面才能加载恢复后的聊天，现在刷新？')) {
-        location.reload();
-    }
+    try {
+        if (typeof ctx.reloadCurrentChat === 'function') await ctx.reloadCurrentChat();
+    } catch { /* 重载失败不致命 */ }
+    lastDelete = null;
+    startVerifyPoll();
+    renderLists().catch(() => {});
 }
-
-// ---------- 三个恢复动作 ----------
 
 async function recoverMissing() {
     const id = identity();
@@ -338,7 +371,14 @@ async function recoverMissing() {
     if (!result || result.state === 'error') return toast('无法核对聊天文件', 'error');
     if (!result.missing && !result.diffs.length) return toast('聊天文件与页面一致，没有需要补回的内容', 'info');
 
-    // 恢复源优先用页面实时内容；页面已切走时用浏览器副本
+    // 安全闸：只有公共前缀完全一致，才允许「文件 + 页面尾部」合并；
+    // 否则（中途删楼/改楼导致错位）合并会制造重复楼层，改为引导逐层还原。
+    if (!result.prefixOk) {
+        toast('楼层存在错位（可能删过/改过中间楼层），不能整体补回，请用「还原楼层内容」逐层处理', 'warning');
+        log('补回被安全闸拦截：前缀不一致', 'warn');
+        return recoverEdited();
+    }
+
     let source = ctx.chat;
     if (lastCapture && lastCapture.chatKey !== id.chatKey) {
         const local = await idbGet(id.chatKey).catch(() => null);
@@ -349,18 +389,14 @@ async function recoverMissing() {
     const merged = [...cloneJson(backend), ...cloneJson(source.slice(backend.length))];
     const lines = [
         `<p>将把页面末尾 <b>${result.missing}</b> 个未保存楼层补进聊天文件（已有楼层不动）。</p>`,
-        ...source.slice(backend.length, backend.length + 30).map((m, i) =>
-            diffLineHtml(backend.length + i, '补回', m, null)),
+        ...source.slice(backend.length, backend.length + 30).map((m, i) => diffLineHtml(backend.length + i, '补回', m, null)),
         result.missing > 30 ? `<p>…共 ${result.missing} 层</p>` : '',
     ].join('');
-    const picked = await confirmBox({
-        title: '补回未保存楼层',
-        html: lines,
-        okText: `补回 ${result.missing} 层`,
-    });
+    const picked = await confirmBox({ title: '补回未保存楼层', html: lines, okText: `补回 ${result.missing} 层` });
     if (!picked.ok) return;
     try {
         await nativeSave(id, merged, ctx.chatMetadata);
+        log(`补回 ${result.missing} 层`);
         toast('已补回，正在核对…', 'success');
         await afterRestore();
     } catch (error) {
@@ -384,11 +420,7 @@ async function recoverEdited() {
             </label>`),
         result.diffs.length > 50 ? `<p>…共 ${result.diffs.length} 层，仅显示前 50</p>` : '',
     ].join('');
-    const box = await confirmBox({
-        title: '还原楼层内容',
-        html: lines,
-        okText: '还原所选楼层',
-    });
+    const box = await confirmBox({ title: '还原楼层内容', html: lines, okText: '还原所选楼层' });
     if (!box.ok) return;
     try {
         const picked = [...box.body.querySelectorAll('.stsnap-guard-diff-pick input:checked')].map((el) => Number(el.dataset.idx));
@@ -396,6 +428,7 @@ async function recoverEdited() {
         const merged = cloneJson(result.backend);
         for (const i of picked) merged[i] = cloneJson(ctx.chat[i]);
         await nativeSave(id, merged, ctx.chatMetadata);
+        log(`还原 ${picked.length} 层`);
         toast(`已还原 ${picked.length} 层`, 'success');
         await afterRestore();
     } catch (error) {
@@ -419,14 +452,11 @@ async function restorePayload(payload, sourceLabel) {
         cmp.diffs.length > 20 ? `<p>…共 ${cmp.diffs.length} 层差异</p>` : '',
         payload.baibaoku ? `<p>这份快照还带了柏宝库数据（${payload.baibaoku.count} 个库）。确认后会先问你要不要一起回滚。</p>` : '',
     ].join('');
-    const box = await confirmBox({
-        title: '恢复聊天备份',
-        html: lines,
-        okText: '覆盖恢复',
-    });
+    const box = await confirmBox({ title: '恢复聊天备份', html: lines, okText: '覆盖恢复' });
     if (!box.ok) return;
     try {
         await nativeSave(id, cloneJson(chat), payload.metadata);
+        log(`恢复备份：${sourceLabel}`);
         toast('已恢复聊天内容', 'success');
         await afterRestore();
     } catch (error) {
@@ -443,6 +473,7 @@ async function restorePayload(payload, sourceLabel) {
         if (!again.ok) return;
         try {
             const data = await post('/guard/restore-baibaoku', { chatKey: id.chatKey, id: payload.id });
+            log(`柏宝库回滚 ${data.restored} 个库`);
             toast(`柏宝库已回滚 ${data.restored} 个库，旧库备份在 ${data.backup}；请重启酒馆`, 'success');
         } catch (error) {
             toast(`柏宝库回滚失败：${error.message}`, 'error');
@@ -450,7 +481,7 @@ async function restorePayload(payload, sourceLabel) {
     }
 }
 
-// ---------- 手动快照 / 历史 ----------
+// ---------- 手动快照 / 历史 / 目录 ----------
 
 async function createChatSnapshot() {
     const id = identity();
@@ -465,16 +496,13 @@ async function createChatSnapshot() {
     }).catch(() => ({ ok: false }));
     try {
         const data = await post('/guard/snapshot', {
-            chatKey: id.chatKey,
-            label: id.label,
+            chatKey: id.chatKey, label: id.label,
             name: String(name).slice(0, 80) || '未命名快照',
-            chat: cloneJson(ctx.chat),
-            metadata: cloneJson(ctx.chatMetadata ?? {}),
+            chat: cloneJson(ctx.chat), metadata: cloneJson(ctx.chatMetadata ?? {}),
             withBaibaoku: withBbk.ok === true,
         });
-        toast(data.baibaoku?.count
-            ? `快照已创建，含柏宝库 ${data.baibaoku.count} 个库（恢复时请重启酒馆）`
-            : '聊天快照已创建（不会被自动清理）', 'success');
+        log(`创建快照「${name}」${data.baibaoku?.count ? '（含柏宝库）' : ''}`);
+        toast(data.baibaoku?.count ? `快照已创建，含柏宝库 ${data.baibaoku.count} 个库（恢复时请重启酒馆）` : '聊天快照已创建（不会被自动清理）', 'success');
         await renderLists();
     } catch (error) {
         toast(`创建失败：${error.message}`, 'error');
@@ -483,16 +511,12 @@ async function createChatSnapshot() {
 
 async function renderLists() {
     const id = identity();
-    const box = root?.querySelector('#stsnap-guard-lists');
+    const box = panelEl?.querySelector('#stsnap-g-lists');
     if (!box) return;
     if (!id) { box.innerHTML = '<div class="stsnap-guard-empty">打开一个聊天后可查看它的守护历史与快照。</div>'; return; }
     let data;
-    try {
-        data = await post('/guard/status', { chatKey: id.chatKey });
-    } catch {
-        box.innerHTML = '<div class="stsnap-guard-empty">服务器守护目录不可用（服务端组件未安装或版本过旧）。</div>';
-        return;
-    }
+    try { data = await post('/guard/status', { chatKey: id.chatKey }); }
+    catch { box.innerHTML = '<div class="stsnap-guard-empty">服务器守护目录不可用（服务端组件未安装或版本过旧）。</div>'; return; }
     const rows = [];
     for (const s of data.snapshots || []) {
         const badge = s.baibaoku?.count ? ` <span class="stsnap-guard-badge">+柏宝库 ${s.baibaoku.count}</span>` : '';
@@ -502,15 +526,26 @@ async function renderLists() {
                 <button class="menu_button stsnap-op" data-gaction="delete" data-kind="snapshot" data-id="${s.id}">删除</button>
             </td></tr>`);
     }
-    for (const h of (data.history || []).slice(0, 5)) {
+    for (const h of (data.history || []).slice(0, 6)) {
         rows.push(`<tr><td>自动守护 ${h.floors} 层</td><td>历史</td><td>${fmtClock(h.capturedAt)}</td>
-            <td class="stsnap-ops">
-                <button class="menu_button stsnap-op" data-gaction="restore" data-kind="history" data-id="${h.id}">恢复</button>
-            </td></tr>`);
+            <td class="stsnap-ops"><button class="menu_button stsnap-op" data-gaction="restore" data-kind="history" data-id="${h.id}">恢复</button></td></tr>`);
     }
     box.innerHTML = rows.length
         ? `<table class="stsnap-table"><thead><tr><th>名称</th><th>类型</th><th>时间</th><th>操作</th></tr></thead><tbody>${rows.join('')}</tbody></table>`
         : '<div class="stsnap-guard-empty">这个聊天还没有守护历史。发一条消息后会自动出现。</div>';
+}
+
+async function renderCatalog() {
+    const box = panelEl?.querySelector('#stsnap-g-catalog');
+    if (!box) return;
+    let data;
+    try { data = await post('/guard/catalog', {}); }
+    catch { box.innerHTML = '<div class="stsnap-guard-empty">目录不可用。</div>'; return; }
+    const chats = data.chats || [];
+    box.innerHTML = chats.length
+        ? chats.map((c) => `<div class="stsnap-g-cat-row"><span class="stsnap-g-cat-label">${escapeHtml(c.label || c.chatKey)}</span>
+            <span class="stsnap-guard-badge">${c.snapshots} 快照</span><span class="stsnap-g-cat-time">${fmtClock(c.updatedAt)}</span></div>`).join('')
+        : '<div class="stsnap-guard-empty">还没有任何聊天的守护数据。</div>';
 }
 
 async function onListClick(event) {
@@ -522,128 +557,301 @@ async function onListClick(event) {
     const itemId = btn.dataset.id;
     if (btn.dataset.gaction === 'delete') {
         if (!confirm('删除这份聊天快照？不可撤销。')) return;
-        try {
-            await post('/guard/delete', { chatKey: id.chatKey, kind, id: itemId });
-            toast('已删除', 'success');
-            await renderLists();
-        } catch (error) {
-            toast(`删除失败：${error.message}`, 'error');
-        }
+        try { await post('/guard/delete', { chatKey: id.chatKey, kind, id: itemId }); toast('已删除', 'success'); await renderLists(); }
+        catch (error) { toast(`删除失败：${error.message}`, 'error'); }
         return;
     }
     try {
         const payload = await post('/guard/get', { chatKey: id.chatKey, kind, id: itemId });
         await restorePayload(payload, kind === 'snapshot' ? `快照「${payload.name}」` : '自动守护历史');
-    } catch (error) {
-        toast(`读取失败：${error.message}`, 'error');
-    }
+    } catch (error) { toast(`读取失败：${error.message}`, 'error'); }
 }
 
-// ---------- 状态行与面板 ----------
+// ---------- 状态行 ----------
 
 function renderStatus(result) {
-    const line = root?.querySelector('#stsnap-guard-status');
-    if (!line) return;
-    if (!result) {
-        line.textContent = '打开一个聊天后开始守护。';
-        line.className = 'stsnap-guard-status';
-        return;
-    }
-    let text;
-    let cls = '';
-    switch (result.state) {
-        case 'saved':
-            text = `已保存 ✓　${result.browserLen} 层与聊天文件一致`;
-            cls = 'ok';
-            break;
+    const targets = [panelEl?.querySelector('#stsnap-g-status'), drawerRoot?.querySelector('#stsnap-guard-status')].filter(Boolean);
+    if (!targets.length) return;
+    let text, cls = '';
+    if (!result) { text = '打开一个聊天后开始守护。'; }
+    else switch (result.state) {
+        case 'saved': text = `已保存 ✓　${result.browserLen} 层与聊天文件一致`; cls = 'ok'; break;
+        case 'generating': text = '生成中…守护暂停核对，结束后自动检查'; cls = 'pending'; break;
+        case 'pending': text = `保存确认中…（页面 ${result.browserLen} / 文件 ${result.backendLen}，等待酒馆落盘）`; cls = 'pending'; break;
+        case 'delete-pending': text = `⚠ 删除尚未写入文件（文件仍多 ${result.deletedFloors} 层）。请点「请求酒馆保存」，不要刷新`; cls = 'warn'; break;
         case 'unsaved': {
             const parts = [];
             if (result.missing) parts.push(`${result.missing} 层未写入文件`);
             if (result.diffs.length) parts.push(`${result.diffs.length} 层内容不一致`);
-            text = `⚠ ${parts.join('，')}（页面 ${result.browserLen} / 文件 ${result.backendLen}）`;
-            cls = 'warn';
-            break;
+            text = `⚠ ${parts.join('，')}（页面 ${result.browserLen} / 文件 ${result.backendLen}）`; cls = 'warn'; break;
         }
-        case 'server-ahead':
-            text = `文件比页面多 ${result.ahead} 层，建议刷新页面`;
-            cls = 'warn';
-            break;
-        default:
-            text = `核对失败：${result.error || '未知原因'}`;
-            cls = 'err';
+        case 'server-ahead': text = `文件比页面多 ${result.ahead} 层。若刚删过楼请点「请求酒馆保存」；否则可刷新`; cls = 'warn'; break;
+        default: text = `核对失败：${result.error || '未知原因'}`; cls = 'err';
     }
     if (!serverGuardOk) text += '　|　服务器守护不可用，副本仅存浏览器';
-    line.textContent = text;
-    line.className = `stsnap-guard-status ${cls}`;
-    const recoverBtn = root?.querySelector('#stsnap-guard-recover');
-    if (recoverBtn) recoverBtn.style.display = result.state === 'unsaved' && result.missing ? '' : 'none';
-    const editBtn = root?.querySelector('#stsnap-guard-edit');
-    if (editBtn) editBtn.style.display = result.state === 'unsaved' && result.diffs?.length ? '' : 'none';
+    for (const line of targets) { line.textContent = text; line.className = `stsnap-guard-status ${cls}`; }
+    const showRecover = result && (result.state === 'unsaved') && result.missing;
+    const showEdit = result && (result.state === 'unsaved') && result.diffs?.length;
+    for (const sel of ['#stsnap-g-recover', '#stsnap-guard-recover']) {
+        const b = (panelEl || drawerRoot)?.querySelector(sel); if (b) b.style.display = showRecover ? '' : 'none';
+    }
+    for (const sel of ['#stsnap-g-edit', '#stsnap-guard-edit']) {
+        const b = (panelEl || drawerRoot)?.querySelector(sel); if (b) b.style.display = showEdit ? '' : 'none';
+    }
 }
 
-const GUARD_TEMPLATE = `
+function renderLog(box) {
+    box.innerHTML = logRing.slice(-12).reverse().map((l) =>
+        `<div class="stsnap-g-log-row ${l.kind}"><span>${fmtClock(l.at)}</span> ${escapeHtml(l.msg)}</div>`).join('')
+        || '<div class="stsnap-guard-empty">暂无运行记录。</div>';
+}
+
+// ---------- 柏宝联动（只读状态 + 跳转，不越权改柏宝绘内部 store） ----------
+
+function renderBaibai() {
+    const box = panelEl?.querySelector('#stsnap-g-baibai');
+    if (!box) return;
+    const es = ctx?.extensionSettings || {};
+    const img = es.baibai_image || {};
+    const book = es.baibai_book || {};
+    const excl = es.baibai_exclude_settings || {};
+    const autoTag = img.autoTag?.enabled ? '开' : '关（纯手动）';
+    const autoImg = img.autoTag?.autoGenerate ? '开' : '关（纯手动）';
+    const exclChars = (excl.excludedChars || []).length;
+    box.innerHTML = `
+        <div class="stsnap-g-bb-row"><span>柏宝绘 · 自动 tag</span><b>${autoTag}</b></div>
+        <div class="stsnap-g-bb-row"><span>柏宝绘 · 自动出图</span><b>${autoImg}</b></div>
+        <div class="stsnap-g-bb-row"><span>柏宝书</span><b>${book.enabled ? '启用' : '停用'}</b></div>
+        <div class="stsnap-g-bb-row"><span>排除角色名单</span><b>${exclChars} 个</b></div>
+        <div class="stsnap-g-bb-actions">
+            <button class="menu_button" id="stsnap-g-open-bbi">打开柏宝绘设置</button>
+            <button class="menu_button" id="stsnap-g-snap-bbk">快照当前聊天+柏宝库</button>
+        </div>
+        <p class="stsnap-guard-note">守护只保护聊天楼层；柏宝库的表格/记忆/向量通过「快照+柏宝库」一起备份与回滚。柏宝绘的自动开关请到它自己的设置里改，这里只读，避免两套状态打架。</p>`;
+    box.querySelector('#stsnap-g-open-bbi')?.addEventListener('click', () => {
+        const item = document.getElementById('bbi-menu-item');
+        if (item) item.click();
+        else toast('未找到柏宝绘入口，请先启用该扩展', 'warning');
+    });
+    box.querySelector('#stsnap-g-snap-bbk')?.addEventListener('click', () => createChatSnapshot());
+}
+
+// ---------- 主题 ----------
+
+const THEMES = {
+    auto: { name: '跟随酒馆', vars: {} },
+    dark: { name: '暗夜', vars: { '--g-bg': '#15161c', '--g-fg': '#e6e6ea', '--g-border': '#33343d', '--g-card': '#1d1e26', '--g-muted': '#9a9aa5' } },
+    light: { name: '白昼', vars: { '--g-bg': '#f6f7fb', '--g-fg': '#23252b', '--g-border': '#d8dae3', '--g-card': '#ffffff', '--g-muted': '#6b6e78' } },
+    green: { name: '护眼', vars: { '--g-bg': '#10201a', '--g-fg': '#d7e8dc', '--g-border': '#2c4437', '--g-card': '#16291f', '--g-muted': '#8fae9b' } },
+};
+
+function applyTheme() {
+    if (!panelEl) return;
+    const key = localStorage.getItem(GUARD_THEME_KEY) || 'auto';
+    const theme = THEMES[key] || THEMES.auto;
+    panelEl.dataset.theme = key;
+    for (const [k, v] of Object.entries(theme.vars)) panelEl.style.setProperty(k, v);
+    if (key === 'auto') {
+        panelEl.style.setProperty('--g-bg', 'var(--SmartThemeBlurTintColor, #1c1c22)');
+        panelEl.style.setProperty('--g-fg', 'var(--SmartThemeBodyColor, #ddd)');
+        panelEl.style.setProperty('--g-border', 'var(--SmartThemeBorderColor, #444)');
+        panelEl.style.setProperty('--g-card', 'var(--SmartThemeChatTintColor, rgba(255,255,255,0.04))');
+        panelEl.style.setProperty('--g-muted', 'var(--SmartThemeEmColor, #999)');
+    }
+    const accent = localStorage.getItem(GUARD_ACCENT_KEY) || '#7c5cff';
+    panelEl.style.setProperty('--g-accent', accent);
+    const sel = panelEl.querySelector('#stsnap-g-theme');
+    if (sel) sel.value = key;
+    const acc = panelEl.querySelector('#stsnap-g-accent');
+    if (acc) acc.value = accent;
+}
+
+// ---------- 悬浮面板 ----------
+
+const PANEL_HTML = `
+<div class="stsnap-g-head" id="stsnap-g-drag">
+    <span class="stsnap-g-title"><i class="fa-solid fa-shield-heart"></i> 聊天守护</span>
+    <span class="stsnap-g-head-actions">
+        <select id="stsnap-g-theme" class="stsnap-g-theme" title="主题"></select>
+        <input type="color" id="stsnap-g-accent" class="stsnap-g-accent" title="强调色">
+        <button type="button" class="stsnap-g-x" id="stsnap-g-close" aria-label="关闭">×</button>
+    </span>
+</div>
+<div class="stsnap-g-body">
+    <div class="stsnap-guard-status" id="stsnap-g-status">初始化…</div>
+    <div class="stsnap-g-actions">
+        <button class="menu_button" id="stsnap-g-check">检查保存状态</button>
+        <button class="menu_button" id="stsnap-g-save">请求酒馆保存</button>
+        <button class="menu_button" id="stsnap-g-recover" style="display:none">补回未保存楼层</button>
+        <button class="menu_button" id="stsnap-g-edit" style="display:none">还原楼层内容</button>
+        <button class="menu_button" id="stsnap-g-snap">创建聊天快照</button>
+    </div>
+    <details class="stsnap-g-sec" open><summary>当前聊天 · 历史与快照</summary><div id="stsnap-g-lists"></div></details>
+    <details class="stsnap-g-sec"><summary>柏宝系列联动</summary><div id="stsnap-g-baibai"></div></details>
+    <details class="stsnap-g-sec"><summary>全部聊天守护目录</summary><div id="stsnap-g-catalog"></div></details>
+    <details class="stsnap-g-sec"><summary>运行日志</summary><div id="stsnap-g-log"></div></details>
+    <details class="stsnap-g-sec"><summary>守护设置</summary>
+        <label class="stsnap-g-field"><span>启用守护</span><input type="checkbox" id="stsnap-g-enabled"></label>
+        <p class="stsnap-guard-note">聊天一变就自动另存副本（浏览器 + 服务器）。核对带「保存确认中」宽限，生成期暂停；删楼后不会盲目建议刷新。恢复只动当前聊天，先预览差异；尾部合并仅在前缀一致时放行，避免重复楼层。</p>
+    </details>
+</div>`;
+
+function isMobile() { return window.matchMedia('(max-width: 768px)').matches; }
+
+function openPanel() {
+    if (panelEl) { panelEl.classList.add('open'); refreshPanel(); return; }
+    panelEl = document.createElement('div');
+    panelEl.id = PANEL_ID;
+    panelEl.className = 'stsnap-g-float';
+    panelEl.innerHTML = PANEL_HTML;
+    document.body.append(panelEl);
+    const themeSel = panelEl.querySelector('#stsnap-g-theme');
+    themeSel.innerHTML = Object.entries(THEMES).map(([k, v]) => `<option value="${k}">${v.name}</option>`).join('');
+    themeSel.addEventListener('change', () => { localStorage.setItem(GUARD_THEME_KEY, themeSel.value); applyTheme(); });
+    panelEl.querySelector('#stsnap-g-accent').addEventListener('input', (e) => { localStorage.setItem(GUARD_ACCENT_KEY, e.target.value); applyTheme(); });
+    panelEl.querySelector('#stsnap-g-close').addEventListener('click', closePanel);
+    panelEl.querySelector('#stsnap-g-check').addEventListener('click', async () => {
+        const r = await verify();
+        if (r?.state === 'saved') toast('聊天文件与页面一致', 'success');
+        else if (r?.state === 'delete-pending') toast('删除尚未落盘，请点「请求酒馆保存」', 'warning');
+        else if (r?.state === 'unsaved') toast('发现未保存内容，可补回或请求保存', 'warning');
+    });
+    panelEl.querySelector('#stsnap-g-save').addEventListener('click', requestSave);
+    panelEl.querySelector('#stsnap-g-recover').addEventListener('click', () => recoverMissing().catch((e) => toast(e.message, 'error')));
+    panelEl.querySelector('#stsnap-g-edit').addEventListener('click', () => recoverEdited().catch((e) => toast(e.message, 'error')));
+    panelEl.querySelector('#stsnap-g-snap').addEventListener('click', createChatSnapshot);
+    panelEl.querySelector('#stsnap-g-lists').addEventListener('click', onListClick);
+    const en = panelEl.querySelector('#stsnap-g-enabled');
+    en.checked = enabled;
+    en.addEventListener('change', () => {
+        enabled = en.checked;
+        localStorage.setItem(GUARD_ENABLED_KEY, enabled ? '1' : '0');
+        const d = drawerRoot?.querySelector('#stsnap-guard-enabled'); if (d) d.checked = enabled;
+        toast(enabled ? '聊天守护已启用' : '聊天守护已停用', 'info');
+        if (enabled) scheduleCapture();
+    });
+    panelEl.querySelectorAll('.stsnap-g-sec').forEach((sec) => {
+        sec.addEventListener('toggle', () => {
+            if (!sec.open) return;
+            if (sec.querySelector('#stsnap-g-catalog')) renderCatalog().catch(() => {});
+            if (sec.querySelector('#stsnap-g-baibai')) renderBaibai();
+            if (sec.querySelector('#stsnap-g-log')) renderLog(sec.querySelector('#stsnap-g-log'));
+        });
+    });
+    applyTheme();
+    restorePos();
+    bindDrag();
+    requestAnimationFrame(() => panelEl.classList.add('open'));
+    refreshPanel();
+}
+
+function closePanel() { panelEl?.classList.remove('open'); }
+
+function refreshPanel() {
+    renderStatus(lastVerify);
+    renderLists().catch(() => {});
+    renderBaibai();
+    const box = panelEl?.querySelector('#stsnap-g-log'); if (box) renderLog(box);
+}
+
+function restorePos() {
+    if (isMobile()) return;
+    try {
+        const p = JSON.parse(localStorage.getItem(GUARD_POS_KEY) || 'null');
+        if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+            panelEl.style.left = `${Math.max(0, Math.min(p.x, window.innerWidth - 120))}px`;
+            panelEl.style.top = `${Math.max(0, Math.min(p.y, window.innerHeight - 80))}px`;
+            panelEl.style.right = 'auto'; panelEl.style.bottom = 'auto';
+        }
+    } catch { /* 默认位置 */ }
+}
+
+function bindDrag() {
+    const handle = panelEl.querySelector('#stsnap-g-drag');
+    let sx = 0, sy = 0, ox = 0, oy = 0, dragging = false;
+    const down = (e) => {
+        if (isMobile()) return;
+        if (e.target.closest('button,select,input')) return;
+        dragging = true;
+        const r = panelEl.getBoundingClientRect();
+        sx = e.clientX; sy = e.clientY; ox = r.left; oy = r.top;
+        panelEl.style.right = 'auto'; panelEl.style.bottom = 'auto';
+        e.preventDefault();
+    };
+    const move = (e) => {
+        if (!dragging) return;
+        const x = Math.max(0, Math.min(ox + e.clientX - sx, window.innerWidth - 120));
+        const y = Math.max(0, Math.min(oy + e.clientY - sy, window.innerHeight - 60));
+        panelEl.style.left = `${x}px`; panelEl.style.top = `${y}px`;
+    };
+    const up = () => {
+        if (!dragging) return;
+        dragging = false;
+        const r = panelEl.getBoundingClientRect();
+        localStorage.setItem(GUARD_POS_KEY, JSON.stringify({ x: r.left, y: r.top }));
+    };
+    handle.addEventListener('pointerdown', down);
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+}
+
+// ---------- 魔法棒入口 ----------
+
+function injectWand() {
+    const tryInject = () => {
+        const menu = document.getElementById('extensionsMenu');
+        if (!menu) return false;
+        if (document.getElementById('stsnap-guard-wand')) return true;
+        const item = document.createElement('div');
+        item.className = 'extension_container interactable';
+        item.tabIndex = 0;
+        item.innerHTML = '<a id="stsnap-guard-wand" class="list-group-item" href="#" title="聊天守护"><i class="fa-solid fa-shield-heart"></i><span>聊天守护</span></a>';
+        item.addEventListener('click', (e) => {
+            e.preventDefault();
+            openPanel();
+            const m = document.getElementById('extensionsMenu'); if (m) m.style.display = 'none';
+        });
+        menu.append(item);
+        return true;
+    };
+    if (tryInject()) return;
+    const timer = setInterval(() => { if (tryInject()) clearInterval(timer); }, 600);
+}
+
+// ---------- 抽屉里的精简入口（保留可发现性） ----------
+
+const DRAWER_TEMPLATE = `
 <details class="stsnap-cats stsnap-guard" id="stsnap-guard">
     <summary>聊天守护（防丢消息）</summary>
     <div class="stsnap-guard-inner">
-        <label class="stsnap-field stsnap-guard-toggle">
-            <span>启用守护</span>
-            <input type="checkbox" id="stsnap-guard-enabled">
-        </label>
+        <label class="stsnap-field stsnap-guard-toggle"><span>启用守护</span><input type="checkbox" id="stsnap-guard-enabled"></label>
         <div class="stsnap-guard-status" id="stsnap-guard-status">初始化…</div>
         <div class="stsnap-actions">
-            <button class="menu_button" id="stsnap-guard-check">检查保存状态</button>
-            <button class="menu_button" id="stsnap-guard-save">请求酒馆保存</button>
+            <button class="menu_button" id="stsnap-guard-open">打开守护面板</button>
             <button class="menu_button" id="stsnap-guard-recover" style="display:none">补回未保存楼层</button>
             <button class="menu_button" id="stsnap-guard-edit" style="display:none">还原楼层内容</button>
-            <button class="menu_button" id="stsnap-guard-snap">创建聊天快照</button>
         </div>
-        <div class="stsnap-guard-note"><b>只管聊天</b>：守护只处理当前聊天的楼层（含候选回复），不动角色卡、世界书、设置和出图。<br>其它数据（角色卡/世界书/设置/扩展/柏宝库）在下方「整包快照」里按分类勾选备份。<br>恢复前一律先列差异；手动快照可勾选「连柏宝库一起存」，然后一起回滚（回滚柏宝库后需重启酒馆）。</div>
-        <div id="stsnap-guard-lists"></div>
+        <div class="stsnap-guard-note">完整功能在左下角魔法棒 →「聊天守护」悬浮面板：状态、历史、快照、柏宝联动、主题与日志。</div>
     </div>
 </details>`;
 
-function bindGuard() {
-    const section = root.querySelector('#stsnap-guard');
-    section.open = localStorage.getItem(GUARD_OPEN_KEY) === '1';
-    section.addEventListener('toggle', () => {
-        localStorage.setItem(GUARD_OPEN_KEY, section.open ? '1' : '0');
-        if (section.open) renderLists().catch(() => {});
-    });
-    const toggle = root.querySelector('#stsnap-guard-enabled');
+function bindDrawer() {
+    const section = drawerRoot.querySelector('#stsnap-guard');
+    if (!section) return;
+    const toggle = section.querySelector('#stsnap-guard-enabled');
     toggle.checked = enabled;
     toggle.addEventListener('change', () => {
         enabled = toggle.checked;
         localStorage.setItem(GUARD_ENABLED_KEY, enabled ? '1' : '0');
-        toast(enabled ? '聊天守护已启用' : '聊天守护已停用', 'info');
+        const p = panelEl?.querySelector('#stsnap-g-enabled'); if (p) p.checked = enabled;
         if (enabled) scheduleCapture();
     });
-    root.querySelector('#stsnap-guard-check').addEventListener('click', async () => {
-        const r = await verify();
-        if (r?.state === 'saved') toast('聊天文件与页面一致', 'success');
-        else if (r?.state === 'unsaved') toast('发现未保存内容，可点「请求酒馆保存」或「补回」', 'warning');
-    });
-    root.querySelector('#stsnap-guard-save').addEventListener('click', async () => {
-        const id = identity();
-        if (!id) return toast('当前没有打开的聊天', 'warning');
-        try {
-            // 优先走酒馆自己的保存（会拿全局锁）；没有该 API 时用原生端点直存
-            if (typeof ctx.saveChatConditional === 'function') {
-                await ctx.saveChatConditional();
-            } else {
-                await nativeSave(id, cloneJson(ctx.chat), ctx.chatMetadata);
-            }
-            const r = await verify();
-            if (r?.state === 'saved') toast('酒馆已保存，核对一致 ✓', 'success');
-            else toast('保存请求已发出，但核对仍有差异，可点「补回未保存楼层」', 'warning');
-        } catch (error) {
-            toast(`保存失败：${error.message}`, 'error');
-        }
-    });
-    root.querySelector('#stsnap-guard-recover').addEventListener('click', () => recoverMissing().catch((e) => toast(e.message, 'error')));
-    root.querySelector('#stsnap-guard-edit').addEventListener('click', () => recoverEdited().catch((e) => toast(e.message, 'error')));
-    root.querySelector('#stsnap-guard-snap').addEventListener('click', () => createChatSnapshot());
-    root.querySelector('#stsnap-guard-lists').addEventListener('click', onListClick);
+    section.querySelector('#stsnap-guard-open').addEventListener('click', openPanel);
+    section.querySelector('#stsnap-guard-recover').addEventListener('click', () => recoverMissing().catch((e) => toast(e.message, 'error')));
+    section.querySelector('#stsnap-guard-edit').addEventListener('click', () => recoverEdited().catch((e) => toast(e.message, 'error')));
 }
+
+// ---------- 事件 ----------
 
 function hookEvents() {
     if (hooksReady) return;
@@ -659,15 +867,25 @@ function hookEvents() {
     for (const name of changeEvents) {
         st.eventSource.on(name, () => scheduleCapture());
     }
+    // 删楼感知：记录删除后的期望长度，供核对识别「删除尚未落盘」
+    if (types.MESSAGE_DELETED) {
+        st.eventSource.on(types.MESSAGE_DELETED, () => {
+            const len = Array.isArray(ctx.chat) ? ctx.chat.length : 0;
+            lastDelete = { at: Date.now(), expectedLen: len };
+            log(`检测到删楼，当前页面 ${len} 层`);
+        });
+    }
+    // 生成期暂停核对，避免把流式中的 transient 状态误报
+    if (types.GENERATION_STARTED) st.eventSource.on(types.GENERATION_STARTED, () => { generationActive = true; });
+    const endGen = () => { generationActive = false; startVerifyPoll(); };
+    if (types.GENERATION_ENDED) st.eventSource.on(types.GENERATION_ENDED, endGen);
+    if (types.GENERATION_STOPPED) st.eventSource.on(types.GENERATION_STOPPED, endGen);
     const chatEvents = [types.CHAT_CHANGED, types.CHAT_LOADED].filter(Boolean);
     for (const name of chatEvents) {
         st.eventSource.on(name, () => {
             ctx = window.SillyTavern.getContext();
-            lastVerify = null;
-            setTimeout(() => {
-                scheduleCapture();
-                renderLists().catch(() => {});
-            }, 600);
+            lastVerify = null; lastDelete = null;
+            setTimeout(() => { scheduleCapture(); renderLists().catch(() => {}); }, 600);
         });
     }
     hooksReady = true;
@@ -676,23 +894,21 @@ function hookEvents() {
 export function initGuard({ post: postFn, toast: toastFn, panel }) {
     post = postFn;
     toast = toastFn;
-    root = panel;
-    if (!root || root.querySelector('#stsnap-guard')) return;
-    const anchor = root.querySelector('.stsnap-note');
-    const holder = document.createElement('div');
-    holder.innerHTML = GUARD_TEMPLATE;
-    const section = holder.firstElementChild;
-    if (anchor) anchor.before(section);
-    else root.querySelector('.inline-drawer-content')?.append(section);
-    bindGuard();
-
+    drawerRoot = panel;
+    injectWand();
+    if (drawerRoot && !drawerRoot.querySelector('#stsnap-guard')) {
+        const anchor = drawerRoot.querySelector('.stsnap-note');
+        const holder = document.createElement('div');
+        holder.innerHTML = DRAWER_TEMPLATE;
+        const section = holder.firstElementChild;
+        if (anchor) anchor.before(section);
+        else drawerRoot.querySelector('.inline-drawer-content')?.append(section);
+        bindDrawer();
+    }
     const tryHook = () => {
         hookEvents();
         if (!hooksReady) setTimeout(tryHook, 1500);
-        else {
-            renderStatus(null);
-            scheduleCapture();
-        }
+        else { renderStatus(null); scheduleCapture(); }
     };
     tryHook();
 }
