@@ -16,7 +16,7 @@ const PUBLIC_DIR = path.join(SERVER_DIR, 'public');
 const UI_TARGET = path.join(PUBLIC_DIR, 'scripts', 'extensions', 'third-party', 'st-snapshot-ui');
 
 const PLUGIN_ID = 'st-snapshot';
-const VERSION = '1.5.1';
+const VERSION = '1.5.2';
 const IMPORT_LIMIT_BYTES = 2 * 1024 * 1024 * 1024;
 const TICK_MS = 30_000;
 const SNAP_PREFIX = 'snap-';
@@ -1101,7 +1101,110 @@ function registerGuardApi(router) {
     }));
 }
 
+// ---------- 更新通告 ----------
+
+const REPO_SLUG = 'yishouyang/ST-Snapshot';
+const UPDATE_TTL_OK = 6 * 60 * 60 * 1000;   // 成功结果缓存 6 小时
+const UPDATE_TTL_FAIL = 10 * 60 * 1000;     // 失败结果缓存 10 分钟
+let updateCache = null;
+
+function versionParts(v) {
+    return String(v || '').replace(/^v/i, '').split(/[.-]/).map((x) => Number.parseInt(x, 10) || 0);
+}
+
+function compareVersion(a, b) {
+    const pa = versionParts(a);
+    const pb = versionParts(b);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+        const x = pa[i] || 0;
+        const y = pb[i] || 0;
+        if (x !== y) return x > y ? 1 : -1;
+    }
+    return 0;
+}
+
+async function fetchJson(url, headers) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+        const res = await fetch(url, { headers, signal: controller.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return await res.json();
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function fetchRelease() {
+    const data = await fetchJson(`https://api.github.com/repos/${REPO_SLUG}/releases/latest`, {
+        'User-Agent': `ST-Snapshot/${VERSION}`,
+        Accept: 'application/vnd.github+json',
+    });
+    return {
+        latest: String(data.tag_name || data.name || '').replace(/^v/i, ''),
+        title: String(data.name || data.tag_name || '').slice(0, 120),
+        url: String(data.html_url || `https://github.com/${REPO_SLUG}/releases`),
+        publishedAt: data.published_at || null,
+        notes: String(data.body || '').slice(0, 4000),
+        source: 'release',
+    };
+}
+
+async function fetchNotice() {
+    const data = await fetchJson(`https://raw.githubusercontent.com/${REPO_SLUG}/main/notice.json`, {
+        'User-Agent': `ST-Snapshot/${VERSION}`,
+    });
+    return {
+        latest: String(data.version || '').replace(/^v/i, ''),
+        title: String(data.title || '').slice(0, 120),
+        url: String(data.url || `https://github.com/${REPO_SLUG}/releases`),
+        publishedAt: data.publishedAt || null,
+        notes: String(data.notes || '').slice(0, 4000),
+        source: 'notice',
+    };
+}
+
+async function fetchLatestRelease() {
+    const [release, notice] = await Promise.allSettled([fetchRelease(), fetchNotice()]);
+    const list = [release, notice].filter((x) => x.status === 'fulfilled' && x.value.latest);
+    if (!list.length) {
+        const err = release.status === 'rejected' ? release.reason : notice.reason;
+        throw new Error(String(err?.message || err || '无可用更新源'));
+    }
+    return list.map((x) => x.value).sort((a, b) => compareVersion(b.latest, a.latest))[0];
+}
+
+function registerUpdateApi(router) {
+    const handler = wrap(async (req, res) => {
+        const force = Boolean(req.body?.force);
+        const ttl = updateCache?.error ? UPDATE_TTL_FAIL : UPDATE_TTL_OK;
+        const fresh = updateCache && (Date.now() - updateCache.at) < ttl;
+        if (force || !fresh) {
+            try {
+                updateCache = { at: Date.now(), ...(await fetchLatestRelease()), error: null };
+            } catch (error) {
+                updateCache = { at: Date.now(), error: String(error?.message || error) };
+            }
+        }
+        const latest = updateCache?.latest || null;
+        ok(res, {
+            current: VERSION,
+            latest,
+            hasUpdate: Boolean(latest) && compareVersion(latest, VERSION) > 0,
+            title: updateCache?.title || null,
+            url: updateCache?.url || `https://github.com/${REPO_SLUG}/releases`,
+            publishedAt: updateCache?.publishedAt || null,
+            notes: updateCache?.notes || '',
+            checkedAt: new Date(updateCache?.at || Date.now()).toISOString(),
+            error: updateCache?.error || null,
+        });
+    });
+    router.get('/v1/update', handler);
+    router.post('/v1/update', handler);
+}
+
 function registerApi(router) {
+    registerUpdateApi(router);
     router.get('/v1/status', wrap(async (req, res) => {
         const { root, handle } = handleUser(req);
         const cfg = await loadConfig(root);

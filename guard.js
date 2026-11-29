@@ -567,6 +567,67 @@ async function onListClick(event) {
     } catch (error) { toast(`读取失败：${error.message}`, 'error'); }
 }
 
+// ---------- 更新通告 ----------
+
+const UPDATE_DISMISS_KEY = 'stsnap:update-dismissed';
+let updateInfo = null;
+
+async function checkUpdate(force = false) {
+    try {
+        updateInfo = await post('/update', force ? { force: true } : {});
+    } catch {
+        updateInfo = { error: '检查更新失败' };
+    }
+    renderUpdate();
+    if (updateInfo?.hasUpdate) {
+        const seen = localStorage.getItem(UPDATE_DISMISS_KEY);
+        if (seen !== updateInfo.latest) {
+            toast(`发现新版本 v${updateInfo.latest}（当前 v${updateInfo.current}），点开聊天守护可查看更新通告`, 'info');
+            localStorage.setItem(UPDATE_DISMISS_KEY, updateInfo.latest);
+        }
+    }
+    return updateInfo;
+}
+
+function renderUpdate() {
+    const badge = panelEl?.querySelector('#stsnap-g-update');
+    const sec = panelEl?.querySelector('#stsnap-g-update-sec');
+    const body = panelEl?.querySelector('#stsnap-g-update-body');
+    const wandBadge = document.querySelector('#stsnap-guard-wand .stsnap-g-wand-dot');
+    const info = updateInfo;
+    if (!badge) return;
+    const hasUpdate = Boolean(info?.hasUpdate);
+    badge.hidden = !hasUpdate;
+    if (wandBadge) wandBadge.style.display = hasUpdate ? 'inline-block' : 'none';
+    if (hasUpdate) {
+        badge.textContent = `新版本 v${info.latest}`;
+        badge.title = info.title || '';
+    }
+    if (sec) sec.classList.toggle('stsnap-g-update-hi', hasUpdate);
+    if (!body) return;
+    if (!info) { body.innerHTML = '<div class="stsnap-guard-empty">正在检查…</div>'; return; }
+    if (info.error) {
+        body.innerHTML = `<div class="stsnap-guard-empty">检查失败：${escapeHtml(info.error)}</div>
+            <button class="menu_button" id="stsnap-g-update-retry">重试</button>`;
+        body.querySelector('#stsnap-g-update-retry')?.addEventListener('click', () => checkUpdate(true));
+        return;
+    }
+    const head = hasUpdate
+        ? `<p class="stsnap-g-upd-line"><b>有新版本：v${escapeHtml(info.latest)}</b>（当前 v${escapeHtml(info.current)}）</p>`
+        : `<p class="stsnap-g-upd-line">已是最新：v${escapeHtml(info.current)}</p>`;
+    const when = info.publishedAt ? `<p class="stsnap-g-upd-time">发布于 ${fmtClock(info.publishedAt)}　检查于 ${fmtClock(info.checkedAt)}</p>` : '';
+    const notes = info.notes
+        ? `<div class="stsnap-g-upd-sub">更新内容</div><pre class="stsnap-g-notes">${escapeHtml(info.notes)}</pre>`
+        : '';
+    body.innerHTML = `${head}${when}
+        <div class="stsnap-g-bb-actions">
+            <button class="menu_button" id="stsnap-g-update-open">打开发布页</button>
+            <button class="menu_button" id="stsnap-g-update-check">重新检查</button>
+        </div>${notes}`;
+    body.querySelector('#stsnap-g-update-open')?.addEventListener('click', () => window.open(info.url, '_blank', 'noopener'));
+    body.querySelector('#stsnap-g-update-check')?.addEventListener('click', () => checkUpdate(true));
+}
+
 // ---------- 状态行 ----------
 
 function renderStatus(result) {
@@ -672,6 +733,7 @@ const PANEL_HTML = `
 <div class="stsnap-g-head" id="stsnap-g-drag">
     <span class="stsnap-g-title"><i class="fa-solid fa-shield-heart"></i> 聊天守护</span>
     <span class="stsnap-g-head-actions">
+        <button type="button" class="stsnap-g-update" id="stsnap-g-update" hidden>新版本</button>
         <select id="stsnap-g-theme" class="stsnap-g-theme" title="主题"></select>
         <input type="color" id="stsnap-g-accent" class="stsnap-g-accent" title="强调色">
         <button type="button" class="stsnap-g-x" id="stsnap-g-close" aria-label="关闭">×</button>
@@ -686,6 +748,7 @@ const PANEL_HTML = `
         <button class="menu_button" id="stsnap-g-edit" style="display:none">还原楼层内容</button>
         <button class="menu_button" id="stsnap-g-snap">创建聊天快照</button>
     </div>
+    <details class="stsnap-g-sec" id="stsnap-g-update-sec"><summary>更新通告</summary><div id="stsnap-g-update-body"></div></details>
     <details class="stsnap-g-sec" open><summary>当前聊天 · 历史与快照</summary><div id="stsnap-g-lists"></div></details>
     <details class="stsnap-g-sec"><summary>柏宝系列联动</summary><div id="stsnap-g-baibai"></div></details>
     <details class="stsnap-g-sec"><summary>全部聊天守护目录</summary><div id="stsnap-g-catalog"></div></details>
@@ -710,6 +773,11 @@ function openPanel() {
     themeSel.addEventListener('change', () => { localStorage.setItem(GUARD_THEME_KEY, themeSel.value); applyTheme(); });
     panelEl.querySelector('#stsnap-g-accent').addEventListener('input', (e) => { localStorage.setItem(GUARD_ACCENT_KEY, e.target.value); applyTheme(); });
     panelEl.querySelector('#stsnap-g-close').addEventListener('click', closePanel);
+    panelEl.querySelector('#stsnap-g-update').addEventListener('click', () => {
+        const sec = panelEl.querySelector('#stsnap-g-update-sec');
+        if (sec) sec.open = true;
+        checkUpdate().catch(() => {});
+    });
     panelEl.querySelector('#stsnap-g-check').addEventListener('click', async () => {
         const r = await verify();
         if (r?.state === 'saved') toast('聊天文件与页面一致', 'success');
@@ -751,6 +819,7 @@ function refreshPanel() {
     renderStatus(lastVerify);
     renderLists().catch(() => {});
     renderBaibai();
+    renderUpdate();
     const box = panelEl?.querySelector('#stsnap-g-log'); if (box) renderLog(box);
 }
 
@@ -832,6 +901,7 @@ const DRAWER_TEMPLATE = `
             <button class="menu_button" id="stsnap-guard-recover" style="display:none">补回未保存楼层</button>
             <button class="menu_button" id="stsnap-guard-edit" style="display:none">还原楼层内容</button>
         </div>
+        <div class="stsnap-guard-update" id="stsnap-guard-update-line" hidden></div>
         <div class="stsnap-guard-note">完整功能在左下角魔法棒 →「聊天守护」悬浮面板：状态、历史、快照、柏宝联动、主题与日志。</div>
     </div>
 </details>`;
@@ -850,6 +920,21 @@ function bindDrawer() {
     section.querySelector('#stsnap-guard-open').addEventListener('click', openPanel);
     section.querySelector('#stsnap-guard-recover').addEventListener('click', () => recoverMissing().catch((e) => toast(e.message, 'error')));
     section.querySelector('#stsnap-guard-edit').addEventListener('click', () => recoverEdited().catch((e) => toast(e.message, 'error')));
+}
+
+function syncDrawerUpdate() {
+    const line = drawerRoot?.querySelector('#stsnap-guard-update-line');
+    if (!line || !updateInfo) return;
+    if (updateInfo.hasUpdate) {
+        line.hidden = false;
+        line.innerHTML = `有新版本 <b>v${escapeHtml(updateInfo.latest)}</b>（当前 v${escapeHtml(updateInfo.current)}）`;
+        line.onclick = () => window.open(updateInfo.url, '_blank', 'noopener');
+        line.style.cursor = 'pointer';
+    } else if (!updateInfo.error) {
+        line.hidden = false;
+        line.textContent = `已是最新 v${updateInfo.current}`;
+        line.style.cursor = 'default';
+    }
 }
 
 // ---------- 事件 ----------
@@ -912,4 +997,6 @@ export function initGuard({ post: postFn, toast: toastFn, panel }) {
         else { renderStatus(null); scheduleCapture(); }
     };
     tryHook();
+    // 启动后延迟检查更新，避免和首屏抢网络
+    setTimeout(() => checkUpdate().then(syncDrawerUpdate).catch(() => {}), 4000);
 }

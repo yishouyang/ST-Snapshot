@@ -116,6 +116,31 @@ curl -fsSL https://raw.githubusercontent.com/yishouyang/ST-Snapshot/main/install
 
 恢复 `baibaoku` / `settings.json` / `extensions` 后**必须重启酒馆**：运行中的进程还持有旧 SQLite 文件句柄，不重启会继续写旧文件。
 
+## 更新通告
+
+插件自带更新检查，不依赖第三方服务：
+
+- 后端 `GET/POST /update` 对比当前版本与 GitHub 最新 Release，同时读取仓库根目录的 `notice.json`，取两者里更高的版本；结果缓存 6 小时（检查失败缓存 10 分钟），超时 8 秒自动放弃。
+- 前端启动 4 秒后静默检查一次；发现新版本时在悬浮面板标题栏显示「新版本 vX」，魔法棒入口加红点，并在同一版本上只弹一次提示。
+- 面板「更新通告」区显示版本对比、发布时间、更新内容和「打开发布页 / 重新检查」；抽屉入口也显示一行版本状态。
+
+**发公告的两种方式**（二选一）：
+
+1. 发 GitHub Release（推荐），`tag_name` 写 `v1.5.2` 这种格式，正文会自动作为更新内容。
+2. 直接改仓库根目录的 `notice.json` 并推到 main，格式：
+
+```json
+{
+  "version": "1.5.2",
+  "title": "v1.5.2 更新通告",
+  "publishedAt": "2026-11-29T14:10:00Z",
+  "url": "https://github.com/yishouyang/ST-Snapshot/releases",
+  "notes": "更新内容，支持多行"
+}
+```
+
+版本号必须大于当前插件版本才会提示。只访问 `api.github.com` 与 `raw.githubusercontent.com`，不上传任何数据；不需要更新提示可在 `manifest` 里删掉对应面板区块，或直接忽略（每次会话最多一次提示）。
+
 ## API
 
 `/api/plugins/st-snapshot/v1`
@@ -127,6 +152,7 @@ curl -fsSL https://raw.githubusercontent.com/yishouyang/ST-Snapshot/main/install
 - `POST /restore` `{ id }`
 - `POST /delete` `{ id }`
 - `GET /download?id=`
+- `GET /update` 或 `POST /update { force }`
 
 POST 需要酒馆 CSRF 头，前端已通过 `getRequestHeaders()` 处理。
 
