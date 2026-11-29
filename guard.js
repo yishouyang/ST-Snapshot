@@ -259,7 +259,7 @@ let popupApi = null;
 async function loadPopupApi() {
     if (popupApi !== null) return popupApi || null;
     try {
-        const mod = await import('../../../../popup.js');
+        const mod = await import('../../../popup.js');
         popupApi = mod?.callGenericPopup && mod?.POPUP_TYPE ? { call: mod.callGenericPopup, type: mod.POPUP_TYPE } : false;
     } catch {
         popupApi = false;
