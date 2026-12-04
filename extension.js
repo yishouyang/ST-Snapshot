@@ -1,11 +1,11 @@
 import { getRequestHeaders } from '../../../../script.js';
-import { initGuard } from './guard.js?v=1.5.5';
+import { initGuard } from './guard.js?v=1.5.6';
 
 const API = '/api/plugins/st-snapshot/v1';
 const PANEL_ID = 'stsnap-panel';
 const OPEN_KEY = 'stsnap:open';
 const REPO_URL = 'https://github.com/yishouyang/ST-Snapshot';
-const INSTALL_CMD = `git clone ${REPO_URL}.git /opt/SillyTavern/plugins/st-snapshot && systemctl restart sillytavern`;
+const INSTALL_CMD = `curl -fsSL ${REPO_URL}/raw/main/install-server.sh | bash`;
 let state = null;
 let timerId = null;
 let visibleCount = 5;

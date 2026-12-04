@@ -67,10 +67,16 @@ SQLite 不是直接拷文件：打包前用 `node:sqlite` 的 `serialize()` 生�
 ### 方式 A：服主一条命令（推荐，前后端一起装）
 
 ```bash
+# 推荐：安装/更新一体脚本（自动找酒馆目录、装/更前后端、按需重启；Termux 与普通用户可直接跑）
+curl -fsSL https://raw.githubusercontent.com/yishouyang/ST-Snapshot/main/install-server.sh | bash
+
+# 或手动（路径与运行用户按自己环境改）：
 git clone https://github.com/yishouyang/ST-Snapshot.git /opt/SillyTavern/plugins/st-snapshot
 chown -R sillytavern:sillytavern /opt/SillyTavern/plugins/st-snapshot
 systemctl restart sillytavern
 ```
+
+以后更新再跑一遍同一条 curl 命令即可：无论当初是脚本装的、「安装扩展」装的还是手动复制的，脚本都会把前端和服务端一起更到位。
 
 插件启动后会自动把前端面板部署到 `public/scripts/extensions/third-party/st-snapshot-ui/`，刷新酒馆即可在扩展设置里看到「酒馆快照」。之后升级插件（`git pull` + 重启）面板会自动同步，不用手动覆盖。
 

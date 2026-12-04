@@ -1,3 +1,13 @@
+## v1.5.6 (2026-12-04)
+- 修复 install-server.sh 预部署前端漏拷 guard.js：extension.js 首行 import guard.js，缺文件时整个前端加载失败、面板不出现（服务端插件未启用时必现）。
+- install-server.sh 重写为安装/更新一体脚本：不强制 root（仅酒馆目录属 root 时需 sudo）；自动定位支持 $HOME/SillyTavern、Termux、脚本位于酒馆内时向上查找 server.js；GNU/BSD stat 兼容。
+- 支持三种已装布局更新：plugins 为 git 仓库（fetch+reset）、前端「安装扩展」仓库+服务端复制件（pull 前端后同步服务端文件）、纯复制件（备份后全新克隆）。
+- git 以仓库属主身份执行（runuser/sudo -u），避免 root 留下 root 属主对象导致酒馆自动更新权限失败；root 安装后 chown 给运行用户。
+- 已有 git 管理的前端仓库时跳过 st-snapshot-ui 部署，避免双面板。
+- 无 systemd（Termux/手动启动）时跳过自动重启并提示手动重启；非 root 时提示 sudo systemctl restart。
+- 面板「服务端未安装」提示的安装命令改为 curl 一键脚本，不再写死 /opt/SillyTavern 与 systemctl。
+- 四种布局沙箱实测通过：全新安装 / 混合布局 / git 布局重复更新 / 脚本在酒馆内自动定位。
+
 ## v1.5.5 (2026-12-04)
 - 自动快照默认间隔 60 → 360 分钟（全平台）。默认值只作用于没有 config.json 的账号；在面板保存过设置的账号保持原值不变。
 - 聊天守护 capture()：整份聊天只序列化一次（原 cloneJson + 判大小两次）；用 cyrb53 指纹（含长度）判断内容与上次成功保存一致时，跳过 IndexedDB 写入与 POST，上次失败过则照发保证重试。核对轮询由首次捕获启动，跳过路径不重复启动。
