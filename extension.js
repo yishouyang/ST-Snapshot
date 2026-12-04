@@ -1,5 +1,5 @@
 import { getRequestHeaders } from '../../../../script.js';
-import { initGuard } from './guard.js?v=1.5.3';
+import { initGuard } from './guard.js?v=1.5.4';
 
 const API = '/api/plugins/st-snapshot/v1';
 const PANEL_ID = 'stsnap-panel';
@@ -231,6 +231,7 @@ const TEMPLATE = `
     <input type="file" id="stsnap-file" accept=".gz,.tgz,.tar.gz,application/gzip" hidden>
 
     <div class="stsnap-meta" id="stsnap-meta"></div>
+    <div class="stsnap-hint stsnap-android" id="stsnap-android" style="display:none"></div>
     <div class="stsnap-hint" id="stsnap-hint" style="display:none"></div>
 
     <div class="stsnap-table-wrap">
@@ -305,7 +306,9 @@ function bindEvents(root) {
         setTimeout(() => {
             const icon = root.querySelector('.inline-drawer-icon');
             if (!icon) return;
-            localStorage.setItem(OPEN_KEY, icon.classList.contains('up') ? '1' : '0');
+            const open = icon.classList.contains('up');
+            localStorage.setItem(OPEN_KEY, open ? '1' : '0');
+            if (open) refresh().catch(() => {}); // 展开时立刻刷新，收起期间不轮询也不积压
         }, 120);
     });
 
@@ -447,7 +450,11 @@ function fillModules() {
 }
 
 function fillMeta() {
-    const next = state.config.enabled ? `下次约 ${fmtTime(state.nextRunAt)}` : '自动快照已关闭';
+    let next = state.config.enabled ? `下次约 ${fmtTime(state.nextRunAt)}` : '自动快照已关闭';
+    if (state.autoRetry) {
+        const reason = String(state.autoRetry.lastError || '').slice(0, 60);
+        next = `⚠ 自动快照失败：${reason}（${fmtTime(state.autoRetry.nextRetryAt)} 重试）`;
+    }
     const db = state.databaseInfo?.count
         ? `　|　柏宝库 ${state.databaseInfo.count} 个库 / ${fmtBytes(state.databaseInfo.bytes)}`
         : '';
@@ -458,6 +465,14 @@ function fillMeta() {
     const badge = $('#stsnap-badge');
     badge.textContent = state.busy ? '正在备份…' : `已启用 v${state.version}`;
     badge.classList.toggle('stsnap-badge-busy', !!state.busy);
+
+    const androidNote = $('#stsnap-android');
+    if (androidNote) {
+        androidNote.style.display = state.android ? 'block' : 'none';
+        if (state.android) {
+            androidNote.textContent = '检测到手机本地酒馆：新装默认关闭自动快照（间隔默认 6 小时），建议平时用「立即快照」手动备份；需要自动备份可在上方开启。';
+        }
+    }
 }
 
 function fillRows() {
@@ -567,8 +582,28 @@ async function init() {
             timerId = null;
             return;
         }
+        // 页面在后台或面板收起时不轮询，让手机浏览器能进空闲
+        if (document.visibilityState === 'hidden') return;
+        if (!panelOpen()) return;
         refresh().catch(() => {});
     }, 60000);
+    bindVisibilityRefresh();
+}
+
+function panelOpen() {
+    const icon = document.querySelector(`#${PANEL_ID} .inline-drawer-icon`);
+    return !!icon && icon.classList.contains('up');
+}
+
+let visibilityBound = false;
+function bindVisibilityRefresh() {
+    if (visibilityBound) return;
+    visibilityBound = true;
+    // 回到前台且面板展开：立刻刷新一次，不用干等下一轮
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState !== 'visible') return;
+        if (panelOpen()) refresh().catch(() => {});
+    });
 }
 
 jQuery(() => {

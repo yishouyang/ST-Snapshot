@@ -16,14 +16,36 @@ const PUBLIC_DIR = path.join(SERVER_DIR, 'public');
 const UI_TARGET = path.join(PUBLIC_DIR, 'scripts', 'extensions', 'third-party', 'st-snapshot-ui');
 
 const PLUGIN_ID = 'st-snapshot';
-const VERSION = '1.5.3';
+const VERSION = '1.5.4';
 const IMPORT_LIMIT_BYTES = 2 * 1024 * 1024 * 1024;
 const TICK_MS = 30_000;
 const SNAP_PREFIX = 'snap-';
 const MAX_KEEP_HARD = 1000;
 
-const HAS_NICE = fs.existsSync('/usr/bin/nice');
-const HAS_IONICE = fs.existsSync('/usr/bin/ionice');
+// v1.5.4：nice/ionice 改为按 PATH 查找（Termux 的 bin 不在 /usr/bin），找不到静默降级
+function findOnPath(bin) {
+    const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+    for (const dir of dirs) {
+        try {
+            if (fs.existsSync(path.join(dir, bin))) return true;
+        } catch { /* ignore */ }
+    }
+    return false;
+}
+let hasNice = findOnPath('nice');
+let hasIonice = findOnPath('ionice');
+const IS_ANDROID = process.platform === 'android' || fs.existsSync('/data/data/com.termux');
+
+// v1.5.4：自动快照失败退避（30 → 60 → 120 分钟封顶），防止失败后每 30 秒重打包
+const AUTO_RETRY_BASE_MIN = 30;
+const AUTO_RETRY_CAP_MIN = 120;
+const autoFailure = new Map(); // userRoot -> { failCount, nextRetryAt, lastError }
+
+// v1.5.4：/status 昂贵字段缓存（60 秒），写操作后主动失效
+const STAT_TTL_MS = 60_000;
+const statCache = new Map(); // userKey -> { at, value }
+// API 传入的 root 可能是相对路径（酒馆 user.directories.root），tick 用绝对路径；统一成绝对路径做键
+function userKey(root) { return path.resolve(root); }
 
 export const info = {
     id: PLUGIN_ID,
@@ -56,8 +78,9 @@ const DEFAULT_CATEGORIES = {
 };
 
 const DEFAULT_CONFIG = {
-    enabled: true,
-    intervalMinutes: 60,
+    // 手机本地酒馆（Termux/Android）默认关自动快照、间隔放宽到 6 小时；已有 config.json 的账号不受影响
+    enabled: !IS_ANDROID,
+    intervalMinutes: IS_ANDROID ? 360 : 60,
     idleSeconds: 45,
     retention: 24,
     maxTotalMB: 2048,
@@ -160,18 +183,20 @@ async function saveConfig(userRoot, cfg) {
     const tmp = `${configPath(userRoot)}.tmp`;
     await fsp.writeFile(tmp, JSON.stringify(normalized, null, 2), 'utf8');
     await fsp.rename(tmp, configPath(userRoot));
+    autoFailure.delete(userKey(userRoot)); // 改过配置视为人工干预，退避清零
+    statCache.delete(userKey(userRoot));
     return normalized;
 }
 
 function tarCommand(args) {
-    if (HAS_IONICE) return ['ionice', '-c', '3', 'nice', '-n', '10', 'tar', ...args];
-    if (HAS_NICE) return ['nice', '-n', '10', 'tar', ...args];
+    if (hasIonice && hasNice) return ['ionice', '-c', '3', 'nice', '-n', '10', 'tar', ...args];
+    if (hasIonice) return ['ionice', '-c', '3', 'tar', ...args];
+    if (hasNice) return ['nice', '-n', '10', 'tar', ...args];
     return ['tar', ...args];
 }
 
-function runTar(args) {
+function spawnTar(cmd) {
     return new Promise((resolve, reject) => {
-        const cmd = tarCommand(args);
         const child = spawn(cmd[0], cmd.slice(1), { stdio: ['ignore', 'ignore', 'pipe'] });
         let stderr = '';
         child.stderr.on('data', (chunk) => {
@@ -185,6 +210,22 @@ function runTar(args) {
             else reject(new Error(`tar exited with ${code}: ${stderr.slice(0, 800)}`));
         });
     });
+}
+
+async function runTar(args) {
+    const usePrefix = hasIonice || hasNice;
+    try {
+        return await spawnTar(usePrefix ? tarCommand(args) : ['tar', ...args]);
+    } catch (error) {
+        // nice/ionice 找到但跑不起来（ENOENT / 126 不可执行 / 127 找不到）→ 降级为普通 tar 重试一次
+        const spawnMissing = error?.code === 'ENOENT';
+        const prefixBroken = usePrefix && /tar exited with (126|127)/.test(error?.message || '');
+        if (!usePrefix || (!spawnMissing && !prefixBroken)) throw error;
+        hasNice = false;
+        hasIonice = false;
+        console.warn('[Snapshot] nice/ionice 不可用，已降级为普通优先级 tar');
+        return await spawnTar(['tar', ...args]);
+    }
 }
 
 // 只列出压缩包条目，不落盘，用于导入前校验路径是否安全
@@ -517,7 +558,10 @@ async function createSnapshot(userRoot, handle, trigger = 'auto', protectId = nu
         const cfg = await loadConfig(userRoot);
         const entries = collectEntries(userRoot, cfg);
         if (entries.length === 0) {
-            throw new Error('没有可备份的数据（请检查分类开关）');
+            // 没有数据（新账号/分类全关）是「跳过」，不是故障，不进入失败退避
+            const error = new Error('没有可备份的数据（请检查分类开关）');
+            error.code = 'STS_EMPTY';
+            throw error;
         }
 
         const dir = snapRoot(userRoot);
@@ -554,6 +598,8 @@ async function createSnapshot(userRoot, handle, trigger = 'auto', protectId = nu
             await fsp.writeFile(path.join(snapDir, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');
 
             await cleanupSnapshots(userRoot, cfg, protectId);
+            autoFailure.delete(userKey(userRoot));
+            statCache.delete(userKey(userRoot));
             console.log(`[Snapshot] ${handle} ${id} ${(meta.bytes / 1048576).toFixed(1)}MB ${databases.length}db (${trigger})`);
             return { ...meta, id };
         } catch (error) {
@@ -1203,6 +1249,27 @@ function registerUpdateApi(router) {
     router.post('/v1/update', handler);
 }
 
+// /status 的昂贵字段（递归 stat / 目录遍历 / 磁盘查询 / 临时目录清理）按账号缓存 60 秒。
+// 快照列表、busy、config 仍实时读取；创建/恢复/删除/导入/改配置后主动失效。
+async function expensiveStatus(userRoot) {
+    const hit = statCache.get(userKey(userRoot));
+    if (hit && Date.now() - hit.at < STAT_TTL_MS) return hit.value;
+    await cleanupTempDirs(userRoot).catch(() => {});
+    let disk = null;
+    try {
+        const st = fs.statfsSync(userRoot);
+        disk = { free: st.bavail * st.bsize, total: st.blocks * st.bsize };
+    } catch { /* ignore */ }
+    const value = {
+        disk,
+        active: lastActivityMs(userRoot),
+        databaseInfo: databaseInfo(userRoot),
+        modules: detectModules(userRoot),
+    };
+    statCache.set(userKey(userRoot), { at: Date.now(), value });
+    return value;
+}
+
 function registerApi(router) {
     registerUpdateApi(router);
     router.get('/v1/status', wrap(async (req, res) => {
@@ -1211,22 +1278,19 @@ function registerApi(router) {
         const list = await listSnapshots(root);
         const latestAt = list[0]?.createdAt || null;
         const now = Date.now();
+        const failure = autoFailure.get(userKey(root)) || null;
+        const retryAt = failure && failure.nextRetryAt > now ? failure.nextRetryAt : 0;
         const dueAt = cfg.enabled
-            ? Math.max(now, (latestAt ? Date.parse(latestAt) : now) + cfg.intervalMinutes * 60000)
+            ? Math.max(now, (latestAt ? Date.parse(latestAt) : now) + cfg.intervalMinutes * 60000, retryAt)
             : null;
         const nextRunAt = dueAt ? new Date(dueAt).toISOString() : null;
-        await cleanupTempDirs(root).catch(() => {});
-        let disk = null;
-        try {
-            const st = fs.statfsSync(root);
-            disk = { free: st.bavail * st.bsize, total: st.blocks * st.bsize };
-        } catch { /* ignore */ }
-        const active = lastActivityMs(root);
+        const heavy = await expensiveStatus(root);
 
         ok(res, {
             installed: true,
             version: VERSION,
             handle,
+            android: IS_ANDROID,
             config: cfg,
             categories: CATEGORIES,
             defaults: DEFAULT_CONFIG,
@@ -1234,12 +1298,17 @@ function registerApi(router) {
             totalBytes: list.reduce((sum, x) => sum + x.bytes, 0),
             latestAt,
             nextRunAt,
-            disk,
+            autoRetry: failure ? {
+                failCount: failure.failCount,
+                nextRetryAt: new Date(failure.nextRetryAt).toISOString(),
+                lastError: failure.lastError,
+            } : null,
+            disk: heavy.disk,
             busy: inflight.has(handle),
             queueDepth,
-            lastActivityAt: active ? new Date(active).toISOString() : null,
-            databaseInfo: databaseInfo(root),
-            modules: detectModules(root),
+            lastActivityAt: heavy.active ? new Date(heavy.active).toISOString() : null,
+            databaseInfo: heavy.databaseInfo,
+            modules: heavy.modules,
         });
     }));
 
@@ -1265,6 +1334,7 @@ function registerApi(router) {
         const { root, handle } = handleUser(req);
         const id = String(req.body?.id || '');
         const result = await restoreSnapshot(root, handle, id);
+        statCache.delete(userKey(root));
         ok(res, result);
     }));
 
@@ -1273,6 +1343,7 @@ function registerApi(router) {
         const id = String(req.body?.id || '');
         if (!/^snap-\d{8}-\d{6}-[a-z0-9]{2,8}$/.test(id)) throw new Error('快照 ID 不合法');
         await fsp.rm(path.join(snapRoot(root), id), { recursive: true, force: true });
+        statCache.delete(userKey(root));
         ok(res, { id });
     }));
 
@@ -1350,6 +1421,7 @@ function registerApi(router) {
             sourceName = sourceName.slice(0, 120);
 
             const meta = await importSnapshot(root, handle, tmp, sourceName);
+            statCache.delete(userKey(root));
             ok(res, meta);
         } finally {
             await fsp.rm(tmp, { force: true }).catch(() => {});
@@ -1435,6 +1507,10 @@ async function tick() {
         const cfg = await loadConfig(root);
         if (!cfg.enabled) continue;
 
+        // 失败退避中：到点前不再尝试，避免「失败 → 删目录 → 30 秒后重来」死循环
+        const failure = autoFailure.get(userKey(root));
+        if (failure && Date.now() < failure.nextRetryAt) continue;
+
         const latestAt = await latestSnapshotAt(root);
         const intervalMs = cfg.intervalMinutes * 60000;
         const age = latestAt ? Date.now() - Date.parse(latestAt) : Infinity;
@@ -1452,7 +1528,15 @@ async function tick() {
         try {
             await createSnapshot(root, name, 'auto');
         } catch (error) {
-            console.warn(`[Snapshot] ${name} 自动快照失败:`, error?.message || error);
+            if (error?.code === 'STS_EMPTY') continue; // 没数据可备：跳过，不算失败
+            const failCount = (autoFailure.get(userKey(root))?.failCount || 0) + 1;
+            const delayMin = Math.min(AUTO_RETRY_CAP_MIN, AUTO_RETRY_BASE_MIN * 2 ** (failCount - 1));
+            autoFailure.set(userKey(root), {
+                failCount,
+                nextRetryAt: Date.now() + delayMin * 60000,
+                lastError: String(error?.message || error).slice(0, 200),
+            });
+            console.warn(`[Snapshot] ${name} 自动快照失败（第 ${failCount} 次，${delayMin} 分钟后重试）:`, error?.message || error);
         }
     }
 }

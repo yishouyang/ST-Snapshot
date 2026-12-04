@@ -192,13 +192,8 @@ async function readBackend(id) {
     return stripHeader(data);
 }
 
-function prefixMatches(a, b, n) {
-    for (let i = 0; i < n; i++) {
-        if (floorFingerprint(a[i]) !== floorFingerprint(b[i])) return false;
-    }
-    return true;
-}
-
+// v1.5.4：核对合并为一趟。prefixOk 数学上恒等于 diffs.length === 0（同一区间同一指纹），
+// 不再单独跑一遍 prefixMatches，500 楼聊天每次核对少算约 2000 次 JSON.stringify。
 function compareChats(browser, backend) {
     const common = Math.min(browser.length, backend.length);
     const diffs = [];
@@ -207,7 +202,7 @@ function compareChats(browser, backend) {
     }
     const missing = browser.length > backend.length ? browser.length - backend.length : 0;
     const ahead = backend.length > browser.length ? backend.length - browser.length : 0;
-    const prefixOk = prefixMatches(browser, backend, common);
+    const prefixOk = diffs.length === 0;
     let state = 'saved';
     if (missing || diffs.length) state = 'unsaved';
     else if (ahead) state = 'server-ahead';
