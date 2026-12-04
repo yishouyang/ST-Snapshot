@@ -3,9 +3,9 @@
     "loading_order": 100,
     "requires": [],
     "optional": [],
-    "js": "extension.js?v=1.5.4",
-    "css": "style.css?v=1.5.4",
+    "js": "extension.js?v=1.5.5",
+    "css": "style.css?v=1.5.5",
     "author": "yishouyang",
-    "version": "1.5.4",
+    "version": "1.5.5",
     "homePage": "https://github.com/yishouyang/ST-Snapshot"
 }

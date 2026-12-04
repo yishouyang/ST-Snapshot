@@ -16,7 +16,7 @@ const PUBLIC_DIR = path.join(SERVER_DIR, 'public');
 const UI_TARGET = path.join(PUBLIC_DIR, 'scripts', 'extensions', 'third-party', 'st-snapshot-ui');
 
 const PLUGIN_ID = 'st-snapshot';
-const VERSION = '1.5.4';
+const VERSION = '1.5.5';
 const IMPORT_LIMIT_BYTES = 2 * 1024 * 1024 * 1024;
 const TICK_MS = 30_000;
 const SNAP_PREFIX = 'snap-';
@@ -44,6 +44,9 @@ const autoFailure = new Map(); // userRoot -> { failCount, nextRetryAt, lastErro
 // v1.5.4：/status 昂贵字段缓存（60 秒），写操作后主动失效
 const STAT_TTL_MS = 60_000;
 const statCache = new Map(); // userKey -> { at, value }
+// v1.5.5：tick 每 30 秒不再重复读盘——快照列表以目录 mtime 失效，config 以文件 mtime 失效
+const snapListCache = new Map(); // userKey -> { mtimeMs, list }
+const cfgCache = new Map(); // userKey -> { mtimeMs, cfg }
 // API 传入的 root 可能是相对路径（酒馆 user.directories.root），tick 用绝对路径；统一成绝对路径做键
 function userKey(root) { return path.resolve(root); }
 
@@ -78,9 +81,10 @@ const DEFAULT_CATEGORIES = {
 };
 
 const DEFAULT_CONFIG = {
-    // 手机本地酒馆（Termux/Android）默认关自动快照、间隔放宽到 6 小时；已有 config.json 的账号不受影响
+    // 手机本地酒馆（Termux/Android）默认关自动快照；已有 config.json 的账号不受影响
     enabled: !IS_ANDROID,
-    intervalMinutes: IS_ANDROID ? 360 : 60,
+    // v1.5.5：全平台默认 6 小时一次（原 60 分钟）；只影响从未保存过设置的账号
+    intervalMinutes: 360,
     idleSeconds: 45,
     retention: 24,
     maxTotalMB: 2048,
@@ -169,9 +173,21 @@ function normalizeConfig(raw) {
 }
 
 async function loadConfig(userRoot) {
+    const key = userKey(userRoot);
+    let mtimeMs = 0;
+    try {
+        mtimeMs = (await fsp.stat(configPath(userRoot))).mtimeMs;
+    } catch {
+        cfgCache.delete(key);
+        return normalizeConfig(null); // 无配置文件：走默认值（不缓存，保证默认值改动即时生效）
+    }
+    const hit = cfgCache.get(key);
+    if (hit && hit.mtimeMs === mtimeMs) return clone(hit.cfg);
     try {
         const raw = JSON.parse(await fsp.readFile(configPath(userRoot), 'utf8'));
-        return normalizeConfig(raw);
+        const cfg = normalizeConfig(raw);
+        cfgCache.set(key, { mtimeMs, cfg });
+        return clone(cfg);
     } catch {
         return normalizeConfig(null);
     }
@@ -185,6 +201,7 @@ async function saveConfig(userRoot, cfg) {
     await fsp.rename(tmp, configPath(userRoot));
     autoFailure.delete(userKey(userRoot)); // 改过配置视为人工干预，退避清零
     statCache.delete(userKey(userRoot));
+    cfgCache.delete(userKey(userRoot));
     return normalized;
 }
 
@@ -482,10 +499,23 @@ function lastActivityMs(userRoot) {
 
 async function listSnapshots(userRoot) {
     const dir = snapRoot(userRoot);
+    const key = userKey(userRoot);
+    // 目录 mtime 只在增删快照时变化；meta.json 一次写入后不再改，所以 mtime 一致即可复用列表。
+    // 创建中的快照（目录已建、meta 未写）由 createSnapshot 成功后的显式失效兜底。
+    let dirMtime = 0;
+    try {
+        dirMtime = (await fsp.stat(dir)).mtimeMs;
+    } catch {
+        snapListCache.delete(key);
+        return [];
+    }
+    const hit = snapListCache.get(key);
+    if (hit && hit.mtimeMs === dirMtime) return hit.list.slice();
     let names = [];
     try {
         names = await fsp.readdir(dir);
     } catch {
+        snapListCache.delete(key);
         return [];
     }
     const out = [];
@@ -510,7 +540,8 @@ async function listSnapshots(userRoot) {
         }
     }
     out.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-    return out;
+    snapListCache.set(key, { mtimeMs: dirMtime, list: out });
+    return out.slice();
 }
 
 async function latestSnapshotAt(userRoot) {
@@ -600,6 +631,7 @@ async function createSnapshot(userRoot, handle, trigger = 'auto', protectId = nu
             await cleanupSnapshots(userRoot, cfg, protectId);
             autoFailure.delete(userKey(userRoot));
             statCache.delete(userKey(userRoot));
+            snapListCache.delete(userKey(userRoot)); // meta 写完时目录 mtime 已不再变化，显式失效兜底
             console.log(`[Snapshot] ${handle} ${id} ${(meta.bytes / 1048576).toFixed(1)}MB ${databases.length}db (${trigger})`);
             return { ...meta, id };
         } catch (error) {
@@ -1010,7 +1042,12 @@ async function guardTrimChats(userRoot) {
 
 async function guardSave(userRoot, payload) {
     const dir = guardChatDir(userRoot, payload.chatKey);
-    const hash = crypto.createHash('sha1').update(JSON.stringify(payload.chat)).digest('hex');
+    // v1.5.5：哈希覆盖 chat + metadata（原先只算 chat，元数据单独变化会被误判「没变」而跳过）
+    const hash = crypto.createHash('sha1')
+        .update(JSON.stringify(payload.chat))
+        .update('\u0000')
+        .update(JSON.stringify(payload.metadata ?? {}))
+        .digest('hex');
     let prev = null;
     try {
         prev = await guardReadJson(path.join(dir, 'pending.json'));
@@ -1422,6 +1459,7 @@ function registerApi(router) {
 
             const meta = await importSnapshot(root, handle, tmp, sourceName);
             statCache.delete(userKey(root));
+            snapListCache.delete(userKey(root));
             ok(res, meta);
         } finally {
             await fsp.rm(tmp, { force: true }).catch(() => {});

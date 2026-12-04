@@ -33,6 +33,7 @@ let lastVerify = null;
 let verifying = false;
 let hooksReady = false;
 let serverGuardOk = true;
+let lastSavedFingerprint = null; // v1.5.5：上次成功保存的内容指纹，内容没变就不重复写 IDB / 发 POST
 let generationActive = false;
 let lastChangeAt = 0;
 let lastDelete = null;          // {at, expectedLen, preFingerprint}
@@ -158,19 +159,40 @@ function scheduleCapture() {
     captureTimer = setTimeout(() => { captureTimer = null; capture().catch(() => {}); }, CAPTURE_DEBOUNCE_MS);
 }
 
+// cyrb53：轻量 53 位字符串哈希，只用于「内容是否和上次一致」判断，配合长度一起比对
+function hashString(str, seed = 0) {
+    let h1 = 0xdeadbeef ^ seed, h2 = 0x41c6ce57 ^ seed;
+    for (let i = 0; i < str.length; i++) {
+        const ch = str.charCodeAt(i);
+        h1 = Math.imul(h1 ^ ch, 2654435761);
+        h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return 4294967296 * (2097151 & h2) + (h1 >>> 0);
+}
+
 async function capture() {
     const id = identity();
     if (!id || !Array.isArray(ctx?.chat) || !ctx.chat.length) return;
-    const chat = cloneJson(ctx.chat);
-    const metadata = cloneJson(ctx.chatMetadata ?? {});
+    // v1.5.5：整份聊天只序列化一次（原先 cloneJson + 判大小共两次）
+    const chatJson = JSON.stringify(ctx.chat);
+    if (chatJson.length > MAX_CHAT_BYTES) return;
+    const metaJson = JSON.stringify(ctx.chatMetadata ?? {});
+    const fingerprint = `${id.chatKey}|${chatJson.length}:${hashString(chatJson)}|${metaJson.length}:${hashString(metaJson)}`;
+    // 内容与上次成功保存完全一致：不重复写 IndexedDB、不重复 POST。
+    // 上次失败过（serverGuardOk=false）则照发，重试语义不变；首次捕获已启动的核对轮询继续进行。
+    if (serverGuardOk && fingerprint === lastSavedFingerprint) return;
+    const chat = JSON.parse(chatJson);
+    const metadata = JSON.parse(metaJson);
     const record = { chatKey: id.chatKey, label: id.label, chat, metadata, capturedAt: new Date().toISOString() };
-    if (JSON.stringify(chat).length > MAX_CHAT_BYTES) return;
     lastCapture = record;
     currentKey = id.chatKey;
     try { await idbPut({ key: id.chatKey, ...record }); } catch { /* 仅服务器 */ }
     try {
         await post('/guard/save', { chatKey: id.chatKey, label: id.label, chat, metadata });
         serverGuardOk = true;
+        lastSavedFingerprint = fingerprint;
     } catch {
         serverGuardOk = false;
     }
@@ -910,8 +932,14 @@ function injectWand() {
         return true;
     };
     ensure();
-    // 自愈：酒馆可能重建魔杖菜单，入口被抹掉时补回（轻量轮询）
-    setInterval(ensure, 2000);
+    // 自愈：酒馆可能重建魔杖菜单，入口被抹掉时补回（轻量轮询）。
+    // v1.5.5：页面在后台时菜单不可见，跳过轮询让浏览器进空闲；回前台立刻补查一次。
+    setInterval(() => {
+        if (document.visibilityState !== 'hidden') ensure();
+    }, 2000);
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') ensure();
+    });
 }
 
 // ---------- 抽屉里的精简入口（保留可发现性） ----------
